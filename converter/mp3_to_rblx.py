@@ -3,10 +3,11 @@
 
 Binary format (little-endian, headerless stream of frames):
   - Sample rate during STFT: 22050 Hz (mono)
-  - FFT window size: 4096 (Hann window, 5.38 Hz bin spacing)
+  - STFT: zero-padded n_fft=4096 with win_length=1536 (69.7 ms Hann window — crisp transients, 5.38 Hz grid)
   - Frame rate: 60 fps (hop_length = round(22050 / 60) = 368)
   - Peak picking: true local maxima with non-maximum suppression + log-parabolic interpolation
-  - Voices per frame: top 64 cleanest frequency peaks (30..7040 Hz)
+  - Perceptual ranking: favors clear vocals/harmonics over low-end rumble while storing true amplitudes
+  - Voices per frame: top 64 cleanest frequency peaks (35..7040 Hz)
   - Bytes per voice: 3 bytes -> struct.pack("<HB", freq_quarter_hz, amplitude_u8)
     where freq_hz = freq_quarter_hz * 0.25 (0.25 Hz resolution up to 16,383.75 Hz)
   - Bytes per frame: 64 * 3 = 192 bytes
@@ -29,20 +30,22 @@ import numpy as np
 
 SAMPLE_RATE = 22050
 N_FFT = 4096
+WIN_LENGTH = 1536  # ~69.7 ms Hann window -> 2.7x sharper transients (no echo smear)
 FPS = 60
 VOICES_PER_FRAME = 64
 BYTES_PER_VOICE = 3
 BYTES_PER_FRAME = VOICES_PER_FRAME * BYTES_PER_VOICE
 FREQ_SCALE = 4.0  # quarter-Hz fixed-point encoding in uint16
-MIN_FREQ_HZ = 30.0
+MIN_FREQ_HZ = 35.0
 MAX_FREQ_HZ = 7040.0  # 16.0 * 440 Hz (safe AudioPlayer.PlaybackSpeed ceiling)
 MIN_PEAK_SPACING_BINS = 3  # ~16.1 Hz minimum spacing to prevent beating/warble
-NOISE_GATE_U8 = 3
+NOISE_GATE_U8 = 4
 
 
 def _extract_frame_peaks(
     mag_frame: np.ndarray,
     log_mag_frame: np.ndarray,
+    rank_weights: np.ndarray,
     *,
     sr: int,
     n_fft: int,
@@ -62,9 +65,9 @@ def _extract_frame_peaks(
     if peak_bins.size == 0:
         return np.zeros(voices, dtype=np.float32), np.zeros(voices, dtype=np.float32)
 
-    # Sort candidate peaks descending by magnitude.
-    peak_mags = mag_frame[peak_bins]
-    order = np.argsort(-peak_mags)
+    # Rank peaks with gentle perceptual weighting so vocals/melody aren't starved by sub-bass.
+    ranked_mags = mag_frame[peak_bins] * rank_weights[peak_bins]
+    order = np.argsort(-ranked_mags)
     peak_bins = peak_bins[order]
 
     # Greedy non-maximum suppression so adjacent side-lobes of one note don't beat together.
@@ -121,11 +124,17 @@ def convert_audio_to_bin(
     duration = float(librosa.get_duration(y=y, sr=sr))
 
     print(
-        f"Running STFT (n_fft={n_fft}, hop_length={hop_length}, target_fps={fps}, window=hann)..."
+        f"Running STFT (n_fft={n_fft}, win_length={WIN_LENGTH}, hop_length={hop_length}, target_fps={fps}, window=hann)..."
     )
-    stft_matrix = librosa.stft(y, n_fft=n_fft, hop_length=hop_length, window="hann")
+    stft_matrix = librosa.stft(
+        y, n_fft=n_fft, win_length=WIN_LENGTH, hop_length=hop_length, window="hann"
+    )
     magnitudes = np.abs(stft_matrix)  # shape: (n_bins, n_frames)
     log_magnitudes = np.log(magnitudes + 1e-12)
+    freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
+
+    # Gentle perceptual curve: keeps sub-bass intact while giving vocals/presence fair voice slots.
+    rank_weights = np.clip((freqs / 300.0) ** 0.35, 0.75, 2.2).astype(np.float32)
 
     n_bins, n_frames = magnitudes.shape
     if n_frames == 0:
@@ -142,6 +151,7 @@ def convert_audio_to_bin(
         f_row, m_row = _extract_frame_peaks(
             magnitudes[:, frame_i],
             log_magnitudes[:, frame_i],
+            rank_weights,
             sr=sr,
             n_fft=n_fft,
             min_bin=min_bin,
@@ -152,10 +162,10 @@ def convert_audio_to_bin(
         all_freqs[frame_i] = f_row
         all_mags[frame_i] = m_row
 
-    # Normalize using the 99.5th percentile of active peaks so one transient doesn't crush the song.
+    # Normalize using the 98.5th percentile of active peaks for loud, balanced full-track presence.
     active_mags = all_mags[all_mags > 0.0]
     if active_mags.size > 0:
-        norm_ref = float(np.percentile(active_mags, 99.5))
+        norm_ref = float(np.percentile(active_mags, 98.5))
         if norm_ref <= 0.0:
             norm_ref = float(np.max(active_mags))
         top_amps = np.clip(np.rint((all_mags / norm_ref) * 255.0), 0, 255).astype(np.uint8)

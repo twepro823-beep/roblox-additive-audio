@@ -12,10 +12,10 @@ local FRAME_STRIDE = VOICE_COUNT * BYTES_PER_VOICE
 local FREQ_SCALE_INV = 0.25 -- uint16 quarter-Hz -> Hz
 local DEFAULT_FPS = 60
 local DEFAULT_MASTER_VOLUME = 1.0
-local TARGET_GAIN = 0.45
-local MAX_SUM_VOLUME = 1.6
-local MAX_RMS_VOLUME = 0.38
-local FREQ_MATCH_RATIO = 0.04
+local TARGET_GAIN = 0.90
+local MAX_SUM_VOLUME = 3.2
+local MAX_RMS_VOLUME = 0.72
+local FREQ_MATCH_RATIO = 0.035
 local MIN_SPEED = 0.05
 local MAX_SPEED = 16.0
 
@@ -346,12 +346,14 @@ local function stepVoices(self: AdditiveSynth, dt: number)
 	local targetFreq = self._targetFreq
 	local targetVol = self._targetVol
 
-	local volAlpha = math.clamp(dt * 28, 0, 1)
-	local freqAlpha = math.clamp(dt * 30, 0, 1)
+	local attackAlpha = math.clamp(dt * 55, 0, 1)
+	local releaseAlpha = math.clamp(dt * 34, 0, 1)
+	local freqAlpha = math.clamp(dt * 42, 0, 1)
 
 	for i = 1, VOICE_COUNT do
 		local curV = voiceVol[i]
 		local tgtV = targetVol[i]
+		local volAlpha = if tgtV > curV then attackAlpha else releaseAlpha
 		local newV = curV + (tgtV - curV) * volAlpha
 		if newV < 0.001 and tgtV == 0 then
 			newV = 0

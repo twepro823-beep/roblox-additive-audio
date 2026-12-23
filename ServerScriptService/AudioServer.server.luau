@@ -130,6 +130,22 @@ task.spawn(function()
 	end
 end)
 
+-- Client handshake: guarantees late-loading clients always receive the stream.
+remote.OnServerEvent:Connect(function(player: Player, action: string)
+	if action ~= "ready" then
+		return
+	end
+	local elapsed = workspace:GetServerTimeNow() - startTime
+	local currentFrame = math.max(0, math.floor(elapsed * FPS))
+	if currentFrame >= totalFrames then
+		return
+	end
+
+	local firstChunkIndex = math.floor(currentFrame / CHUNK_FRAMES) + 1
+	print(string.format("[AudioServer] Client %s ready; sending from chunk %d/%d", player.Name, firstChunkIndex, chunkCount))
+	sendStreamToPlayer(player, firstChunkIndex)
+end)
+
 -- Late-joiner support: send remaining chunks with the original startTime.
 Players.PlayerAdded:Connect(function(player: Player)
 	local elapsed = workspace:GetServerTimeNow() - startTime

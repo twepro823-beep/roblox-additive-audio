@@ -10,7 +10,7 @@ local VOICE_COUNT = 64
 local BYTES_PER_VOICE = 3
 local FRAME_STRIDE = VOICE_COUNT * BYTES_PER_VOICE
 local DEFAULT_FPS = 60
-local DEFAULT_MASTER_VOLUME = 0.45
+local DEFAULT_MASTER_VOLUME = 1.0
 
 export type SynthOptions = {
 	sineAssetId: string?,
@@ -142,7 +142,7 @@ function AdditiveSynth.new(options: SynthOptions?): AdditiveSynth
 		_startTime = nil,
 		_totalFrames = nil,
 		_fps = fps,
-		_gain = masterVolume / 16,
+		_gain = masterVolume / 4,
 		_playing = false,
 		_connection = nil,
 		_lastFrameIndex = -1,
@@ -183,7 +183,7 @@ function AdditiveSynth.silence(self: AdditiveSynth)
 end
 
 function AdditiveSynth.setMasterVolume(self: AdditiveSynth, volume: number)
-	self._gain = math.clamp(volume, 0, 2) / 16
+	self._gain = math.clamp(volume, 0, 4) / 4
 end
 
 local function findChunkForFrame(chunks: { ChunkEntry }, frameIndex: number): ChunkEntry?
@@ -211,7 +211,7 @@ local function applyFrame(self: AdditiveSynth, chunk: ChunkEntry, localFrame: nu
 			player.Volume = 0
 		else
 			player.PlaybackSpeed = freq / BASE_FREQUENCY
-			player.Volume = (amp / 255) * gain
+			player.Volume = math.clamp((amp / 255) * gain, 0, 1)
 		end
 	end
 end

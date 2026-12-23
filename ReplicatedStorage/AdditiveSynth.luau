@@ -4,7 +4,7 @@
 local RunService = game:GetService("RunService")
 local SoundService = game:GetService("SoundService")
 
-local SINE_ASSET_ID = "rbxassetid://YOUR_440HZ_SINE_ID"
+local SINE_ASSET_ID = "rbxassetid://125290196063877"
 local BASE_FREQUENCY = 440
 local VOICE_COUNT = 64
 local BYTES_PER_VOICE = 3

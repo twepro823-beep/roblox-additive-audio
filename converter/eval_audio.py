@@ -31,7 +31,7 @@ def synthesize_section(
     *,
     num_voices: int,
     num_noise: int,
-    compand: bool = False,
+    compand_mode: str = "linear",
     target_gain: float = 0.80,
     max_sum: float = 1.95,
     max_rms: float = 0.58,
@@ -48,8 +48,10 @@ def synthesize_section(
     for fi in range(num_f):
         freqs = voices_sec[fi]["freq_q"] * 0.25
         amps = voices_sec[fi]["amp"] / 255.0
-        if compand:
+        if compand_mode == "sqrt":
             amps = amps * amps
+        elif compand_mode == "mu":
+            amps = (np.power(64.0, amps) - 1.0) / 63.0
         sum_a = float(np.sum(amps))
         rms_a = float(np.sqrt(np.sum(amps * amps)))
         scale = min(
@@ -85,7 +87,7 @@ def synthesize_section(
     return y_sine, y_mix
 
 
-def evaluate(bin_path: pathlib.Path, mp3_path: pathlib.Path, num_voices: int, num_noise: int, compand: bool = False) -> None:
+def evaluate(bin_path: pathlib.Path, mp3_path: pathlib.Path, num_voices: int, num_noise: int, compand_mode: str = "linear") -> None:
     stride = num_voices * 3 + num_noise
     data = bin_path.read_bytes()
     assert len(data) % stride == 0, f"Size {len(data)} not divisible by stride {stride}"
@@ -127,7 +129,7 @@ def evaluate(bin_path: pathlib.Path, mp3_path: pathlib.Path, num_voices: int, nu
             noise_all[sf : sf + nf],
             num_voices=num_voices,
             num_noise=num_noise,
-            compand=compand,
+            compand_mode=compand_mode,
             noise_gains=default_ng[:num_noise],
         )
         mr = np.log(librosa.feature.melspectrogram(y=y_ref, sr=SR, n_mels=64) + 1e-7).ravel()
@@ -152,5 +154,7 @@ if __name__ == "__main__":
     ap.add_argument("--voices", type=int, default=128)
     ap.add_argument("--noise", type=int, default=16)
     ap.add_argument("--compand", action="store_true")
+    ap.add_argument("--compand-mode", choices=["linear", "sqrt", "mu"], default=None)
     args = ap.parse_args()
-    evaluate(args.bin_path, args.mp3, args.voices, args.noise, compand=args.compand)
+    cm = args.compand_mode or ("sqrt" if args.compand else "linear")
+    evaluate(args.bin_path, args.mp3, args.voices, args.noise, compand_mode=cm)

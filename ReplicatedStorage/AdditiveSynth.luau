@@ -5,7 +5,7 @@ local RunService = game:GetService("RunService")
 local SoundService = game:GetService("SoundService")
 
 local SINE_ASSET_ID = "rbxassetid://125290196063877"
-local NOISE_ASSET_ID = "rbxassetid://137248396516271"
+local NOISE_ASSET_ID = "rbxassetid://105789790269299" -- seamless looping pink noise (-3 dB/oct, warm & hiss-free!)
 local BASE_FREQUENCY = 440
 local VOICE_COUNT = 192
 local BYTES_PER_VOICE = 3
@@ -182,24 +182,24 @@ function AdditiveSynth.new(options: SynthOptions?): AdditiveSynth
 
 	local masterEQ = Instance.new("AudioEqualizer")
 	masterEQ.Name = "MasterEQ"
-	masterEQ.LowGain = 1.5
-	masterEQ.MidGain = 0.0
-	masterEQ.HighGain = 1.0
+	masterEQ.LowGain = 1.0
+	masterEQ.MidGain = 0.5
+	masterEQ.HighGain = 1.5
 	masterEQ.Parent = container
 
 	local masterComp = Instance.new("AudioCompressor")
 	masterComp.Name = "MasterComp"
-	masterComp.Threshold = -14
-	masterComp.Ratio = 3.0
-	masterComp.Attack = 0.015
-	masterComp.Release = 0.14
-	masterComp.MakeupGain = 2.5
+	masterComp.Threshold = -16
+	masterComp.Ratio = 2.8
+	masterComp.Attack = 0.012
+	masterComp.Release = 0.12
+	masterComp.MakeupGain = 3.0
 	masterComp.Parent = container
 
 	local masterLimiter = Instance.new("AudioLimiter")
 	masterLimiter.Name = "MasterLimiter"
 	masterLimiter.MaxLevel = -0.5
-	masterLimiter.Release = 0.05
+	masterLimiter.Release = 0.04
 	masterLimiter.Parent = container
 
 	table.insert(wires, createWire(sineBus, masterEQ, container))

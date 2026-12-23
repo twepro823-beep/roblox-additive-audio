@@ -22,7 +22,7 @@ import librosa
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
-SAMPLE_RATE = 22050
+SAMPLE_RATE = 44100  # 44100 / 735 = 60.000000 fps EXACT (zero drift across entire song!)
 FPS = 60
 BYTES_PER_VOICE = 3
 FREQ_SCALE = 4.0
@@ -35,11 +35,11 @@ NOISE_BANDS: tuple[tuple[float, float], ...] = (
 )
 NOISE_BAND_COUNT = len(NOISE_BANDS)
 
-# Multi-resolution bands: (lo_hz, hi_hz, n_fft, win_len, min_spacing_hz)
+# Multi-resolution bands @ 44.1kHz: (lo_hz, hi_hz, n_fft, win_len, min_spacing_hz)
 MR_BANDS: tuple[tuple[float, float, int, int, float], ...] = (
-    (35.0, 300.0, 8192, 3584, 8.0),
-    (300.0, 2400.0, 4096, 1536, 11.0),
-    (2400.0, 8800.0, 2048, 768, 22.0),
+    (35.0, 300.0, 16384, 7168, 8.0),
+    (300.0, 2400.0, 8192, 3072, 11.0),
+    (2400.0, 8800.0, 4096, 1536, 22.0),
 )
 CONTINUE_FREQ_RATIO = 0.045
 NOISE_BAND_GATE_U8 = 18

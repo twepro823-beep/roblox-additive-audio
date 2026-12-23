@@ -65,7 +65,7 @@ MIN_FREQ_HZ = 40.0
 MAX_FREQ_HZ = 7200.0  # PlaybackSpeed <= 16.36
 CONTINUE_FREQ_RATIO = 0.048
 NOISE_GATE_U8 = 2
-NOISE_BAND_GATE_U8 = 3
+NOISE_BAND_GATE_U8 = 18  # clean silence between drum hits (zero continuous hiss/chiado)
 
 # Multi-resolution STFT definitions: (lo_hz, hi_hz, n_fft, win_length, min_spacing_hz)
 MR_BANDS: tuple[tuple[float, float, int, int, float], ...] = (
@@ -292,18 +292,11 @@ def convert_audio_to_bin(
             )
 
         pfi = min(fi, n_perc_frames - 1)
-        ffi = min(fi, n_full_frames - 1)
         for bi in range(NOISE_BAND_COUNT):
             mask = perc_band_masks[bi]
             p_vals = perc_mag[mask, pfi]
-            p_rms = float(np.sqrt(np.mean(p_vals * p_vals))) if p_vals.size > 0 else 0.0
-            # Above 3.1 kHz, blend full-mix energy so hi-hats, cymbals & breath track accurately.
-            if bi >= 10:
-                f_vals = full_mag[mask, ffi]
-                f_rms = float(np.sqrt(np.mean(f_vals * f_vals))) if f_vals.size > 0 else 0.0
-                all_noise[fi, bi] = 0.55 * p_rms + 0.45 * f_rms
-            else:
-                all_noise[fi, bi] = p_rms
+            # Pure percussive stem only -> zero continuous static/chiado on sustained chords!
+            all_noise[fi, bi] = float(np.sqrt(np.mean(p_vals * p_vals))) if p_vals.size > 0 else 0.0
 
     print("Tracking continuous sinusoidal partials into persistent slots 0..127...")
     slot_freqs, slot_mags, cont_rate = _track_partials_into_slots(frame_peaks, voices)

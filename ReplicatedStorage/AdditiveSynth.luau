@@ -17,31 +17,32 @@ local DEFAULT_FPS = 60
 local DEFAULT_MASTER_VOLUME = 1.0
 local DEFAULT_SINE_MIX = 1.0
 local DEFAULT_NOISE_MIX = 1.0
-local TARGET_GAIN = 0.65
-local MAX_SUM_VOLUME = 1.55
-local MAX_RMS_VOLUME = 0.45
+local TARGET_GAIN = 0.80
+local MAX_SUM_VOLUME = 1.95
+local MAX_RMS_VOLUME = 0.58
 local MIN_SPEED = 0.05
 local MAX_SPEED = 16.5
+local NOISE_GATE_RAW = 28 -- hard-gate low noise values so quiet passages have zero hiss/chiado
 
 -- 16 log-spaced bandpass noise bands (~half-octave spacing across 120..10,000 Hz)
--- Gains calibrated directly against original mthw.mp3 (Log-Mel corr 0.9092, LSD 1.7034)
+-- Tuned specifically for Roblox AudioFilter Bandpass so drums snap without static/chiado
 local NOISE_BAND_CONFIGS = {
-	{ name = "Noise_01", frequency = 145, q = 2.0, gain = 0.65 },
-	{ name = "Noise_02", frequency = 207, q = 2.0, gain = 0.65 },
-	{ name = "Noise_03", frequency = 291, q = 2.0, gain = 0.60 },
-	{ name = "Noise_04", frequency = 407, q = 2.0, gain = 0.60 },
-	{ name = "Noise_05", frequency = 567, q = 2.0, gain = 0.60 },
-	{ name = "Noise_06", frequency = 789, q = 2.0, gain = 0.62 },
-	{ name = "Noise_07", frequency = 1091, q = 2.0, gain = 0.65 },
-	{ name = "Noise_08", frequency = 1497, q = 2.0, gain = 0.70 },
-	{ name = "Noise_09", frequency = 2028, q = 2.0, gain = 0.75 },
-	{ name = "Noise_10", frequency = 2699, q = 2.1, gain = 0.80 },
-	{ name = "Noise_11", frequency = 3543, q = 2.1, gain = 0.85 },
-	{ name = "Noise_12", frequency = 4589, q = 2.1, gain = 0.88 },
-	{ name = "Noise_13", frequency = 5791, q = 2.2, gain = 0.90 },
-	{ name = "Noise_14", frequency = 7070, q = 2.2, gain = 0.90 },
-	{ name = "Noise_15", frequency = 8305, q = 2.2, gain = 0.90 },
-	{ name = "Noise_16", frequency = 9434, q = 2.0, gain = 0.90 },
+	{ name = "Noise_01", frequency = 145, q = 2.8, gain = 0.045 },
+	{ name = "Noise_02", frequency = 207, q = 2.8, gain = 0.045 },
+	{ name = "Noise_03", frequency = 291, q = 2.8, gain = 0.040 },
+	{ name = "Noise_04", frequency = 407, q = 2.8, gain = 0.035 },
+	{ name = "Noise_05", frequency = 567, q = 2.8, gain = 0.035 },
+	{ name = "Noise_06", frequency = 789, q = 2.8, gain = 0.035 },
+	{ name = "Noise_07", frequency = 1091, q = 3.0, gain = 0.035 },
+	{ name = "Noise_08", frequency = 1497, q = 3.0, gain = 0.040 },
+	{ name = "Noise_09", frequency = 2028, q = 3.0, gain = 0.045 },
+	{ name = "Noise_10", frequency = 2699, q = 3.2, gain = 0.050 },
+	{ name = "Noise_11", frequency = 3543, q = 3.2, gain = 0.055 },
+	{ name = "Noise_12", frequency = 4589, q = 3.2, gain = 0.060 },
+	{ name = "Noise_13", frequency = 5791, q = 3.4, gain = 0.065 },
+	{ name = "Noise_14", frequency = 7070, q = 3.4, gain = 0.070 },
+	{ name = "Noise_15", frequency = 8305, q = 3.4, gain = 0.070 },
+	{ name = "Noise_16", frequency = 9434, q = 3.2, gain = 0.065 },
 }
 
 export type SynthOptions = {
@@ -361,7 +362,13 @@ local function updateTargets(self: AdditiveSynth, chunk: ChunkEntry, localFrame:
 	local noiseTargetVol = self._noiseTargetVol
 	for i = 1, NOISE_BAND_COUNT do
 		local nRaw = buffer.readu8(buf, baseOffset + NOISE_BYTE_OFFSET + (i - 1))
-		noiseTargetVol[i] = math.clamp((nRaw / 255) * NOISE_BAND_CONFIGS[i].gain * noiseMaster, 0, 1)
+		if nRaw < NOISE_GATE_RAW then
+			noiseTargetVol[i] = 0
+		else
+			-- Exponential shaping kills background hiss while keeping sharp drum hits intact.
+			local norm = (nRaw - NOISE_GATE_RAW) / (255 - NOISE_GATE_RAW)
+			noiseTargetVol[i] = math.clamp((norm * norm) * NOISE_BAND_CONFIGS[i].gain * noiseMaster, 0, 1)
+		end
 	end
 end
 

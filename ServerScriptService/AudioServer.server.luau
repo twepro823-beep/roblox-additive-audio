@@ -90,10 +90,13 @@ print(
 	)
 )
 
+local sentPlayers: { [Player]: boolean } = {}
+
 local function sendStreamToPlayer(player: Player, firstChunkIndex: number)
-	if player.Parent ~= Players then
+	if player.Parent ~= Players or sentPlayers[player] then
 		return
 	end
+	sentPlayers[player] = true
 
 	remote:FireClient(player, "init", {
 		startTime = startTime,
@@ -114,25 +117,13 @@ local function sendStreamToPlayer(player: Player, firstChunkIndex: number)
 	end)
 end
 
--- Broadcast to all currently connected players.
-remote:FireAllClients("init", {
-	startTime = startTime,
-	totalFrames = totalFrames,
-	fps = FPS,
-	chunkFrames = CHUNK_FRAMES,
-	chunkCount = chunkCount,
-})
-
-task.spawn(function()
-	for i = 1, chunkCount do
-		remote:FireAllClients("chunk", chunks[i])
-		task.wait(CHUNK_SEND_INTERVAL)
-	end
+Players.PlayerRemoving:Connect(function(player: Player)
+	sentPlayers[player] = nil
 end)
 
--- Client handshake: guarantees late-loading clients always receive the stream.
+-- Client handshake: guarantees late-loading clients receive the stream exactly once.
 remote.OnServerEvent:Connect(function(player: Player, action: string)
-	if action ~= "ready" then
+	if action ~= "ready" or sentPlayers[player] then
 		return
 	end
 	local elapsed = workspace:GetServerTimeNow() - startTime

@@ -10,7 +10,11 @@ local VOICE_COUNT = 64
 local BYTES_PER_VOICE = 3
 local FRAME_STRIDE = VOICE_COUNT * BYTES_PER_VOICE
 local DEFAULT_FPS = 60
-local DEFAULT_MASTER_VOLUME = 1.0
+local DEFAULT_MASTER_VOLUME = 2.0
+local MAX_SUM_VOLUME = 6.0
+local FREQ_MATCH_RATIO = 0.08
+local MIN_SPEED = 0.05
+local MAX_SPEED = 16.0
 
 export type SynthOptions = {
 	sineAssetId: string?,
@@ -28,16 +32,24 @@ type ChunkEntry = {
 export type AdditiveSynth = {
 	_voices: { AudioPlayer },
 	_wires: { Wire },
+	_voiceFreq: { number },
+	_voiceVol: { number },
+	_targetFreq: { number },
+	_targetVol: { number },
+	_usedVoice: { boolean },
+	_usedBin: { boolean },
+	_binFreq: { number },
+	_binAmp: { number },
 	_container: Folder,
 	_emitter: AudioEmitter?,
 	_listener: AudioListener?,
 	_output: AudioDeviceOutput?,
 	_ownsListener: boolean,
-	_chunks: { ChunkEntry },
+	_chunks: { [number]: ChunkEntry },
 	_startTime: number?,
 	_totalFrames: number?,
 	_fps: number,
-	_gain: number,
+	_masterVolume: number,
 	_playing: boolean,
 	_connection: RBXScriptConnection?,
 	_lastFrameIndex: number,
@@ -116,6 +128,15 @@ function AdditiveSynth.new(options: SynthOptions?): AdditiveSynth
 	end
 
 	local voices: { AudioPlayer } = table.create(VOICE_COUNT)
+	local voiceFreq: { number } = table.create(VOICE_COUNT, BASE_FREQUENCY)
+	local voiceVol: { number } = table.create(VOICE_COUNT, 0)
+	local targetFreq: { number } = table.create(VOICE_COUNT, BASE_FREQUENCY)
+	local targetVol: { number } = table.create(VOICE_COUNT, 0)
+	local usedVoice: { boolean } = table.create(VOICE_COUNT, false)
+	local usedBin: { boolean } = table.create(VOICE_COUNT, false)
+	local binFreq: { number } = table.create(VOICE_COUNT, 0)
+	local binAmp: { number } = table.create(VOICE_COUNT, 0)
+
 	for i = 1, VOICE_COUNT do
 		local player = Instance.new("AudioPlayer")
 		player.Name = "Voice_" .. tostring(i)
@@ -133,6 +154,14 @@ function AdditiveSynth.new(options: SynthOptions?): AdditiveSynth
 	local self = setmetatable({
 		_voices = voices,
 		_wires = wires,
+		_voiceFreq = voiceFreq,
+		_voiceVol = voiceVol,
+		_targetFreq = targetFreq,
+		_targetVol = targetVol,
+		_usedVoice = usedVoice,
+		_usedBin = usedBin,
+		_binFreq = binFreq,
+		_binAmp = binAmp,
 		_container = container,
 		_emitter = emitter,
 		_listener = listener,
@@ -142,7 +171,7 @@ function AdditiveSynth.new(options: SynthOptions?): AdditiveSynth
 		_startTime = nil,
 		_totalFrames = nil,
 		_fps = fps,
-		_gain = masterVolume / 4,
+		_masterVolume = masterVolume,
 		_playing = false,
 		_connection = nil,
 		_lastFrameIndex = -1,
@@ -177,16 +206,20 @@ end
 
 function AdditiveSynth.silence(self: AdditiveSynth)
 	local voices = self._voices
+	local voiceVol = self._voiceVol
+	local targetVol = self._targetVol
 	for i = 1, VOICE_COUNT do
+		voiceVol[i] = 0
+		targetVol[i] = 0
 		voices[i].Volume = 0
 	end
 end
 
 function AdditiveSynth.setMasterVolume(self: AdditiveSynth, volume: number)
-	self._gain = math.clamp(volume, 0, 4) / 4
+	self._masterVolume = math.clamp(volume, 0, 5)
 end
 
-local function findChunkForFrame(chunks: { ChunkEntry }, frameIndex: number): ChunkEntry?
+local function findChunkForFrame(chunks: { [number]: ChunkEntry }, frameIndex: number): ChunkEntry?
 	for _, chunk in chunks do
 		if frameIndex >= chunk.startFrame and frameIndex < chunk.startFrame + chunk.frameCount then
 			return chunk
@@ -195,23 +228,136 @@ local function findChunkForFrame(chunks: { ChunkEntry }, frameIndex: number): Ch
 	return nil
 end
 
-local function applyFrame(self: AdditiveSynth, chunk: ChunkEntry, localFrame: number)
+local function updateTargets(self: AdditiveSynth, chunk: ChunkEntry, localFrame: number)
 	local buf = chunk.data
 	local baseOffset = localFrame * FRAME_STRIDE
+
+	local binFreq = self._binFreq
+	local binAmp = self._binAmp
+	local usedVoice = self._usedVoice
+	local usedBin = self._usedBin
+	local voiceFreq = self._voiceFreq
+	local voiceVol = self._voiceVol
+	local targetFreq = self._targetFreq
+	local targetVol = self._targetVol
+
+	-- Read and dynamically shape the frame amplitudes (lifts quiet bins cleanly).
+	local sumAmp = 0
+	for b = 1, VOICE_COUNT do
+		local voiceOffset = baseOffset + (b - 1) * BYTES_PER_VOICE
+		local freq = buffer.readu16(buf, voiceOffset)
+		local rawAmp = buffer.readu8(buf, voiceOffset + 2)
+
+		binFreq[b] = freq
+		if freq > 0 and rawAmp > 0 then
+			local shaped = math.sqrt(rawAmp / 255)
+			binAmp[b] = shaped
+			sumAmp += shaped
+		else
+			binAmp[b] = 0
+		end
+		usedVoice[b] = false
+		usedBin[b] = false
+	end
+
+	-- Keep total summed volume loud and crisp without clipping.
+	local maxSum = MAX_SUM_VOLUME * self._masterVolume
+	local scale = if sumAmp > 0 then math.min(self._masterVolume * 0.32, maxSum / sumAmp) else 0
+
+	-- Pass 1: Keep active voices locked onto nearby frequencies (prevents pitch-jumping clicks).
+	for b = 1, VOICE_COUNT do
+		local f = binFreq[b]
+		local a = binAmp[b]
+		if a <= 0 then
+			continue
+		end
+
+		local bestVoice = 0
+		local bestDiff = f * FREQ_MATCH_RATIO
+
+		for v = 1, VOICE_COUNT do
+			if not usedVoice[v] and voiceVol[v] > 0.002 then
+				local diff = math.abs(voiceFreq[v] - f)
+				if diff < bestDiff then
+					bestDiff = diff
+					bestVoice = v
+				end
+			end
+		end
+
+		if bestVoice ~= 0 then
+			usedVoice[bestVoice] = true
+			usedBin[b] = true
+			targetFreq[bestVoice] = f
+			targetVol[bestVoice] = math.clamp(a * scale, 0, 1)
+		end
+	end
+
+	-- Pass 2: Assign remaining bins to the quietest free voices.
+	for b = 1, VOICE_COUNT do
+		if usedBin[b] or binAmp[b] <= 0 then
+			continue
+		end
+
+		local quietestVoice = 0
+		local quietestVol = math.huge
+		for v = 1, VOICE_COUNT do
+			if not usedVoice[v] and voiceVol[v] < quietestVol then
+				quietestVol = voiceVol[v]
+				quietestVoice = v
+			end
+		end
+
+		if quietestVoice ~= 0 then
+			usedVoice[quietestVoice] = true
+			usedBin[b] = true
+			targetFreq[quietestVoice] = binFreq[b]
+			targetVol[quietestVoice] = math.clamp(binAmp[b] * scale, 0, 1)
+			-- Snap pitch immediately when restarting a silent voice.
+			if voiceVol[quietestVoice] < 0.005 then
+				voiceFreq[quietestVoice] = binFreq[b]
+			end
+		end
+	end
+
+	-- Fade out unmatched voices smoothly to zero.
+	for v = 1, VOICE_COUNT do
+		if not usedVoice[v] then
+			targetVol[v] = 0
+		end
+	end
+end
+
+local function stepVoices(self: AdditiveSynth, dt: number)
 	local voices = self._voices
-	local gain = self._gain
+	local voiceFreq = self._voiceFreq
+	local voiceVol = self._voiceVol
+	local targetFreq = self._targetFreq
+	local targetVol = self._targetVol
+
+	local volAlpha = math.clamp(dt * 30, 0, 1)
+	local freqAlpha = math.clamp(dt * 35, 0, 1)
 
 	for i = 1, VOICE_COUNT do
-		local voiceOffset = baseOffset + (i - 1) * BYTES_PER_VOICE
-		local freq = buffer.readu16(buf, voiceOffset)
-		local amp = buffer.readu8(buf, voiceOffset + 2)
-		local player = voices[i]
+		local curV = voiceVol[i]
+		local tgtV = targetVol[i]
+		local newV = curV + (tgtV - curV) * volAlpha
+		if newV < 0.001 and tgtV == 0 then
+			newV = 0
+		end
+		voiceVol[i] = newV
 
-		if amp == 0 or freq == 0 then
+		local curF = voiceFreq[i]
+		local tgtF = targetFreq[i]
+		local newF = if curV < 0.005 then tgtF else curF + (tgtF - curF) * freqAlpha
+		voiceFreq[i] = newF
+
+		local player = voices[i]
+		if newV == 0 then
 			player.Volume = 0
 		else
-			player.PlaybackSpeed = freq / BASE_FREQUENCY
-			player.Volume = math.clamp((amp / 255) * gain, 0, 1)
+			player.PlaybackSpeed = math.clamp(newF / BASE_FREQUENCY, MIN_SPEED, MAX_SPEED)
+			player.Volume = newV
 		end
 	end
 end
@@ -222,7 +368,7 @@ function AdditiveSynth.start(self: AdditiveSynth)
 	end
 	self._playing = true
 
-	self._connection = RunService.Heartbeat:Connect(function()
+	self._connection = RunService.Heartbeat:Connect(function(dt: number)
 		local startTime = self._startTime
 		if not startTime then
 			return
@@ -244,21 +390,22 @@ function AdditiveSynth.start(self: AdditiveSynth)
 			return
 		end
 
-		if frameIndex == self._lastFrameIndex then
-			return
-		end
-
-		local chunk = findChunkForFrame(self._chunks, frameIndex)
-		if not chunk then
-			if self._lastFrameIndex ~= -2 then
-				self:silence()
-				self._lastFrameIndex = -2
+		if frameIndex ~= self._lastFrameIndex then
+			local chunk = findChunkForFrame(self._chunks, frameIndex)
+			if chunk then
+				self._lastFrameIndex = frameIndex
+				updateTargets(self, chunk, frameIndex - chunk.startFrame)
+			else
+				if self._lastFrameIndex ~= -2 then
+					for v = 1, VOICE_COUNT do
+						self._targetVol[v] = 0
+					end
+					self._lastFrameIndex = -2
+				end
 			end
-			return
 		end
 
-		self._lastFrameIndex = frameIndex
-		applyFrame(self, chunk, frameIndex - chunk.startFrame)
+		stepVoices(self, dt)
 	end)
 end
 

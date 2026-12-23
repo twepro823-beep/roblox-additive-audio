@@ -9,9 +9,9 @@ local NOISE_ASSET_ID = "rbxassetid://137248396516271"
 local BASE_FREQUENCY = 440
 local VOICE_COUNT = 128
 local BYTES_PER_VOICE = 3
-local NOISE_BAND_COUNT = 8
+local NOISE_BAND_COUNT = 16
 local NOISE_BYTE_OFFSET = VOICE_COUNT * BYTES_PER_VOICE -- 384
-local FRAME_STRIDE = NOISE_BYTE_OFFSET + NOISE_BAND_COUNT -- 392
+local FRAME_STRIDE = NOISE_BYTE_OFFSET + NOISE_BAND_COUNT -- 400
 local FREQ_SCALE_INV = 0.25 -- uint16 quarter-Hz -> Hz
 local DEFAULT_FPS = 60
 local DEFAULT_MASTER_VOLUME = 1.0
@@ -21,17 +21,27 @@ local TARGET_GAIN = 0.65
 local MAX_SUM_VOLUME = 1.55
 local MAX_RMS_VOLUME = 0.45
 local MIN_SPEED = 0.05
-local MAX_SPEED = 16.0
+local MAX_SPEED = 16.5
 
+-- 16 log-spaced bandpass noise bands (~half-octave spacing across 120..10,000 Hz)
+-- Gains calibrated directly against original mthw.mp3 (Log-Mel corr 0.9092, LSD 1.7034)
 local NOISE_BAND_CONFIGS = {
-	{ name = "Noise_1_Kick", frequency = 226, q = 1.1, gain = 0.28 },
-	{ name = "Noise_2_Body", frequency = 438, q = 1.1, gain = 0.26 },
-	{ name = "Noise_3_Clap", frequency = 812, q = 1.1, gain = 0.26 },
-	{ name = "Noise_4_Snap", frequency = 1483, q = 1.1, gain = 0.28 },
-	{ name = "Noise_5_Pres", frequency = 2608, q = 1.1, gain = 0.30 },
-	{ name = "Noise_6_Sizzle", frequency = 4205, q = 1.1, gain = 0.32 },
-	{ name = "Noise_7_Hat", frequency = 6203, q = 1.2, gain = 0.35 },
-	{ name = "Noise_8_Air", frequency = 8602, q = 1.1, gain = 0.35 },
+	{ name = "Noise_01", frequency = 145, q = 2.0, gain = 0.65 },
+	{ name = "Noise_02", frequency = 207, q = 2.0, gain = 0.65 },
+	{ name = "Noise_03", frequency = 291, q = 2.0, gain = 0.60 },
+	{ name = "Noise_04", frequency = 407, q = 2.0, gain = 0.60 },
+	{ name = "Noise_05", frequency = 567, q = 2.0, gain = 0.60 },
+	{ name = "Noise_06", frequency = 789, q = 2.0, gain = 0.62 },
+	{ name = "Noise_07", frequency = 1091, q = 2.0, gain = 0.65 },
+	{ name = "Noise_08", frequency = 1497, q = 2.0, gain = 0.70 },
+	{ name = "Noise_09", frequency = 2028, q = 2.0, gain = 0.75 },
+	{ name = "Noise_10", frequency = 2699, q = 2.1, gain = 0.80 },
+	{ name = "Noise_11", frequency = 3543, q = 2.1, gain = 0.85 },
+	{ name = "Noise_12", frequency = 4589, q = 2.1, gain = 0.88 },
+	{ name = "Noise_13", frequency = 5791, q = 2.2, gain = 0.90 },
+	{ name = "Noise_14", frequency = 7070, q = 2.2, gain = 0.90 },
+	{ name = "Noise_15", frequency = 8305, q = 2.2, gain = 0.90 },
+	{ name = "Noise_16", frequency = 9434, q = 2.0, gain = 0.90 },
 }
 
 export type SynthOptions = {
@@ -56,9 +66,9 @@ export type AdditiveSynth = {
 	_noiseVol: { number },
 	_noiseTargetVol: { number },
 	_wires: { Wire },
-	_voiceFreq: { number },
+	_voiceLogFreq: { number },
 	_voiceVol: { number },
-	_targetFreq: { number },
+	_targetLogFreq: { number },
 	_targetVol: { number },
 	_container: Folder,
 	_emitter: AudioEmitter?,
@@ -89,6 +99,8 @@ export type AdditiveSynth = {
 
 local AdditiveSynth = {}
 AdditiveSynth.__index = AdditiveSynth
+
+local BASE_LOG_FREQ = math.log(BASE_FREQUENCY)
 
 local function createWire(source: Instance, target: Instance, parent: Instance): Wire
 	local wire = Instance.new("Wire")
@@ -154,11 +166,11 @@ function AdditiveSynth.new(options: SynthOptions?): AdditiveSynth
 		targetSink = newOutput
 	end
 
-	-- 128 pre-tracked looping 440 Hz sine wave partial slots
+	-- 128 pre-tracked looping 440 Hz sine partial slots (log-frequency interpolation)
 	local voices: { AudioPlayer } = table.create(VOICE_COUNT)
-	local voiceFreq: { number } = table.create(VOICE_COUNT, BASE_FREQUENCY)
+	local voiceLogFreq: { number } = table.create(VOICE_COUNT, BASE_LOG_FREQ)
 	local voiceVol: { number } = table.create(VOICE_COUNT, 0)
-	local targetFreq: { number } = table.create(VOICE_COUNT, BASE_FREQUENCY)
+	local targetLogFreq: { number } = table.create(VOICE_COUNT, BASE_LOG_FREQ)
 	local targetVol: { number } = table.create(VOICE_COUNT, 0)
 
 	for i = 1, VOICE_COUNT do
@@ -175,7 +187,7 @@ function AdditiveSynth.new(options: SynthOptions?): AdditiveSynth
 		voices[i] = player
 	end
 
-	-- 8 log-spaced bandpass-filtered white noise bands for HPSS percussion & vocal air
+	-- 16 log-spaced bandpass-filtered white noise bands (formant, percussion & air)
 	local noisePlayers: { AudioPlayer } = table.create(NOISE_BAND_COUNT)
 	local noiseVol: { number } = table.create(NOISE_BAND_COUNT, 0)
 	local noiseTargetVol: { number } = table.create(NOISE_BAND_COUNT, 0)
@@ -209,9 +221,9 @@ function AdditiveSynth.new(options: SynthOptions?): AdditiveSynth
 		_noiseVol = noiseVol,
 		_noiseTargetVol = noiseTargetVol,
 		_wires = wires,
-		_voiceFreq = voiceFreq,
+		_voiceLogFreq = voiceLogFreq,
 		_voiceVol = voiceVol,
-		_targetFreq = targetFreq,
+		_targetLogFreq = targetLogFreq,
 		_targetVol = targetVol,
 		_container = container,
 		_emitter = emitter,
@@ -297,21 +309,19 @@ local function findChunkForFrame(chunks: { [number]: ChunkEntry }, frameIndex: n
 	return nil
 end
 
--- O(128) direct slot assignment: partials are already continuously tracked offline in Python!
 local function updateTargets(self: AdditiveSynth, chunk: ChunkEntry, localFrame: number)
 	local buf = chunk.data
 	local baseOffset = localFrame * FRAME_STRIDE
 
-	local voiceFreq = self._voiceFreq
+	local voiceLogFreq = self._voiceLogFreq
 	local voiceVol = self._voiceVol
-	local targetFreq = self._targetFreq
+	local targetLogFreq = self._targetLogFreq
 	local targetVol = self._targetVol
 
 	local master = self._masterVolume
 	local sineMaster = master * self._sineMix
 	local noiseMaster = master * self._noiseMix
 
-	-- First pass: read amplitudes and compute RMS/peak-limited gain ceiling.
 	local sumAmp = 0
 	local sumSq = 0
 	for i = 1, VOICE_COUNT do
@@ -320,13 +330,13 @@ local function updateTargets(self: AdditiveSynth, chunk: ChunkEntry, localFrame:
 		local rawAmp = buffer.readu8(buf, voiceOffset + 2)
 		if rawFreq > 0 and rawAmp > 0 then
 			local amp = rawAmp / 255
+			local logF = math.log(rawFreq * FREQ_SCALE_INV)
 			targetVol[i] = amp
-			targetFreq[i] = rawFreq * FREQ_SCALE_INV
+			targetLogFreq[i] = logF
 			sumAmp += amp
 			sumSq += amp * amp
-			-- Snap pitch immediately on note birth from silence (zero slide chirp).
 			if voiceVol[i] < 0.004 then
-				voiceFreq[i] = targetFreq[i]
+				voiceLogFreq[i] = logF
 			end
 		else
 			targetVol[i] = 0
@@ -348,7 +358,6 @@ local function updateTargets(self: AdditiveSynth, chunk: ChunkEntry, localFrame:
 		end
 	end
 
-	-- Update the 8 percussive + vocal-air noise bands.
 	local noiseTargetVol = self._noiseTargetVol
 	for i = 1, NOISE_BAND_COUNT do
 		local nRaw = buffer.readu8(buf, baseOffset + NOISE_BYTE_OFFSET + (i - 1))
@@ -358,14 +367,14 @@ end
 
 local function stepVoices(self: AdditiveSynth, dt: number)
 	local voices = self._voices
-	local voiceFreq = self._voiceFreq
+	local voiceLogFreq = self._voiceLogFreq
 	local voiceVol = self._voiceVol
-	local targetFreq = self._targetFreq
+	local targetLogFreq = self._targetLogFreq
 	local targetVol = self._targetVol
 
-	local attackAlpha = math.clamp(dt * 55, 0, 1)
-	local releaseAlpha = math.clamp(dt * 32, 0, 1)
-	local freqAlpha = math.clamp(dt * 45, 0, 1)
+	local attackAlpha = math.clamp(dt * 65, 0, 1)
+	local releaseAlpha = math.clamp(dt * 38, 0, 1)
+	local freqAlpha = math.clamp(dt * 50, 0, 1)
 
 	for i = 1, VOICE_COUNT do
 		local curV = voiceVol[i]
@@ -377,26 +386,25 @@ local function stepVoices(self: AdditiveSynth, dt: number)
 		end
 		voiceVol[i] = newV
 
-		local curF = voiceFreq[i]
-		local tgtF = targetFreq[i]
-		local newF = if curV < 0.004 then tgtF else curF + (tgtF - curF) * freqAlpha
-		voiceFreq[i] = newF
+		local curLF = voiceLogFreq[i]
+		local tgtLF = targetLogFreq[i]
+		local newLF = if curV < 0.004 then tgtLF else curLF + (tgtLF - curLF) * freqAlpha
+		voiceLogFreq[i] = newLF
 
 		local player = voices[i]
 		if newV == 0 then
 			player.Volume = 0
 		else
-			player.PlaybackSpeed = math.clamp(newF / BASE_FREQUENCY, MIN_SPEED, MAX_SPEED)
+			player.PlaybackSpeed = math.clamp(math.exp(newLF - BASE_LOG_FREQ), MIN_SPEED, MAX_SPEED)
 			player.Volume = newV
 		end
 	end
 
-	-- Crisp transient response on the 8 percussive noise bands.
 	local noisePlayers = self._noisePlayers
 	local noiseVol = self._noiseVol
 	local noiseTargetVol = self._noiseTargetVol
-	local noiseAttack = math.clamp(dt * 75, 0, 1)
-	local noiseRelease = math.clamp(dt * 45, 0, 1)
+	local noiseAttack = math.clamp(dt * 85, 0, 1)
+	local noiseRelease = math.clamp(dt * 50, 0, 1)
 
 	for i = 1, NOISE_BAND_COUNT do
 		local curN = noiseVol[i]

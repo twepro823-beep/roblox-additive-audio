@@ -24,6 +24,8 @@ local synth = AdditiveSynth.new({
 	sineAssetId = "rbxassetid://125290196063877",
 	noiseAssetId = "rbxassetid://137248396516271",
 	masterVolume = 1.0,
+	sineMix = 1.0,
+	noiseMix = 1.0,
 })
 
 local loggedFirstChunk = false

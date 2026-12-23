@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Convert an MP3 (or other audio file) into Sines + Noise (SMS) frames for Roblox.
+"""Convert an MP3 into HPSS + offline partial-tracked Sines + 8-band Noise frames for Roblox.
 
 Binary format (little-endian, headerless stream of frames):
   - Sample rate during STFT: 22050 Hz (mono)
-  - STFT: n_fft=4096, win_length=2048 (92.9 ms Hann window, 5.38 Hz bin grid)
-  - Frame rate: 60 fps (hop_length = round(22050 / 60) = 368)
-  - Per-frame payload (FRAME_STRIDE = 387 bytes):
-      * 128 harmonic sine voices x 3 bytes: struct.pack("<HB", freq_quarter_hz, amp_u8)
-        where freq_hz = freq_quarter_hz * 0.25 (0.25 Hz resolution, 40..3800 Hz)
-      * 3 residual noise bands x 1 byte: struct.pack("<BBB", mid_u8, pres_u8, air_u8)
-        - mid:  250..1200 Hz  (snare body / claps / low-mid grit)
-        - pres: 1200..3500 Hz (vocal breath / consonants / snare snap)
-        - air:  3500..9000 Hz (hi-hats / cymbals / sparkle / air)
-  - Bytes per second: 387 * 60 = 23,220 bytes (10s chunk = 232,200 bytes)
+  - Separation: HPSS (librosa.effects.hpss) splits Harmonic vs Percussive stems
+  - Harmonic STFT: n_fft=4096, win_length=2048 (92.9 ms Hann, 5.38 Hz grid), hop=368 (~60 fps)
+  - Offline partial tracker: assigns peaks into persistent slots 0..127 so each Luau voice
+    continuously tracks the same note/harmonic (minimal pitch jumps, zero O(N^2) runtime cost!)
+  - Per-frame payload (FRAME_STRIDE = 392 bytes):
+      * 128 pre-tracked harmonic slots x 3 bytes: struct.pack("<HB", freq_quarter_hz, amp_u8)
+        where freq_hz = freq_quarter_hz * 0.25 (0.25 Hz resolution, 40..4200 Hz)
+      * 8 log-spaced noise bands x 1 byte: struct.pack("<8B", ...)
+        (percussive stem energy + subtle harmonic upper-band residual for vocal breath)
+  - Bytes per second: 392 * 60 = 23,520 bytes (10s chunk = 235,200 bytes)
 """
 
 from __future__ import annotations
@@ -32,22 +32,31 @@ import numpy as np
 SAMPLE_RATE = 22050
 N_FFT = 4096
 WIN_LENGTH = 2048
+PERC_N_FFT = 2048
+PERC_WIN_LENGTH = 1024  # sharper ~46.4 ms window for punchy drum transients
 FPS = 60
 VOICES_PER_FRAME = 128
 BYTES_PER_VOICE = 3
 NOISE_BANDS: tuple[tuple[float, float], ...] = (
-    (250.0, 1200.0),
-    (1200.0, 3500.0),
-    (3500.0, 9000.0),
+    (160.0, 320.0),    # 1: kick punch / low tom
+    (320.0, 600.0),    # 2: snare thump / body
+    (600.0, 1100.0),   # 3: clap / snare crack
+    (1100.0, 2000.0),  # 4: mid snap / transient bite
+    (2000.0, 3400.0),  # 5: vocal presence / consonants
+    (3400.0, 5200.0),  # 6: snare sizzle / crispness
+    (5200.0, 7400.0),  # 7: hi-hats
+    (7400.0, 10000.0), # 8: air / cymbal shimmer
 )
-BYTES_PER_FRAME = VOICES_PER_FRAME * BYTES_PER_VOICE + len(NOISE_BANDS)
+NOISE_BAND_COUNT = len(NOISE_BANDS)
+BYTES_PER_FRAME = VOICES_PER_FRAME * BYTES_PER_VOICE + NOISE_BAND_COUNT  # 392
 FREQ_SCALE = 4.0
 MIN_FREQ_HZ = 40.0
-MAX_FREQ_HZ = 3800.0
-MIN_PEAK_SPACING_BINS = 3
+MAX_FREQ_HZ = 4200.0
+MIN_PEAK_SPACING_BINS = 3  # ~16.1 Hz minimum spacing to prevent beating/warble
+CONTINUE_FREQ_RATIO = 0.045  # max relative freq drift to continue an existing partial slot
 NOISE_GATE_U8 = 3
-NOISE_BAND_GATE_U8 = 6
-PEAK_MASK_HALF_WIDTH = 2  # Hann main-lobe mask radius when computing residual noise
+NOISE_BAND_GATE_U8 = 5
+PEAK_MASK_HALF_WIDTH = 2
 
 
 def _extract_frame_peaks(
@@ -59,7 +68,7 @@ def _extract_frame_peaks(
     n_fft: int,
     min_bin: int,
     max_bin: int,
-    voices: int,
+    max_peaks: int,
     min_spacing: int,
 ) -> tuple[np.ndarray, np.ndarray, list[int]]:
     """Find top-N true spectral peaks with log-magnitude parabolic interpolation."""
@@ -69,10 +78,8 @@ def _extract_frame_peaks(
     is_peak = (center > left) & (center >= right) & (center > 0.0)
     peak_bins = np.nonzero(is_peak)[0] + min_bin
 
-    out_freqs = np.zeros(voices, dtype=np.float32)
-    out_mags = np.zeros(voices, dtype=np.float32)
     if peak_bins.size == 0:
-        return out_freqs, out_mags, []
+        return np.empty(0, dtype=np.float32), np.empty(0, dtype=np.float32), []
 
     ranked_mags = mag_frame[peak_bins] * rank_weights[peak_bins]
     order = np.argsort(-ranked_mags)
@@ -83,12 +90,11 @@ def _extract_frame_peaks(
         bi = int(b)
         if all(abs(bi - sb) >= min_spacing for sb in selected_bins):
             selected_bins.append(bi)
-            if len(selected_bins) >= voices:
+            if len(selected_bins) >= max_peaks:
                 break
 
-    k = len(selected_bins)
-    if k == 0:
-        return out_freqs, out_mags, []
+    if not selected_bins:
+        return np.empty(0, dtype=np.float32), np.empty(0, dtype=np.float32), []
 
     sb_arr = np.asarray(selected_bins, dtype=np.int32)
     alpha = log_mag_frame[sb_arr - 1]
@@ -100,12 +106,82 @@ def _extract_frame_peaks(
     delta = np.clip(delta, -0.5, 0.5)
 
     true_bins = sb_arr.astype(np.float64) + delta
-    true_freqs = true_bins * (sr / n_fft)
-    true_mags = np.exp(beta - 0.25 * (alpha - gamma) * delta)
+    true_freqs = (true_bins * (sr / n_fft)).astype(np.float32)
+    true_mags = np.exp(beta - 0.25 * (alpha - gamma) * delta).astype(np.float32)
+    return true_freqs, true_mags, selected_bins
 
-    out_freqs[:k] = true_freqs.astype(np.float32)
-    out_mags[:k] = true_mags.astype(np.float32)
-    return out_freqs, out_mags, selected_bins
+
+def _track_partials_into_slots(
+    frame_peaks: list[tuple[np.ndarray, np.ndarray]],
+    voices: int,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Assign frame peaks into persistent slots 0..voices-1 for smooth trajectories."""
+    n_frames = len(frame_peaks)
+    slot_freqs = np.zeros((n_frames, voices), dtype=np.float32)
+    slot_mags = np.zeros((n_frames, voices), dtype=np.float32)
+
+    prev_freq = np.zeros(voices, dtype=np.float32)
+    prev_mag = np.zeros(voices, dtype=np.float32)
+    idle_age = np.full(voices, 1000, dtype=np.int32)
+
+    continued_count = 0
+    total_active_prev = 0
+
+    for fi in range(n_frames):
+        freqs, mags = frame_peaks[fi]
+        n_p = freqs.size
+        used_peak = np.zeros(n_p, dtype=bool)
+        used_slot = np.zeros(voices, dtype=bool)
+
+        # Pass 1: continue active slots strongest-first to lock melodies/vocals tightly.
+        active_slots = np.nonzero(prev_mag > 0.0)[0]
+        total_active_prev += active_slots.size
+        if active_slots.size > 0 and n_p > 0:
+            active_order = active_slots[np.argsort(-prev_mag[active_slots])]
+            for s in active_order:
+                sf = prev_freq[s]
+                max_diff = sf * CONTINUE_FREQ_RATIO
+                best_p = -1
+                best_diff = max_diff
+                for p in range(n_p):
+                    if not used_peak[p]:
+                        diff = abs(float(freqs[p] - sf))
+                        if diff <= best_diff:
+                            best_diff = diff
+                            best_p = p
+                if best_p >= 0:
+                    used_peak[best_p] = True
+                    used_slot[s] = True
+                    slot_freqs[fi, s] = freqs[best_p]
+                    slot_mags[fi, s] = mags[best_p]
+                    idle_age[s] = 0
+                    continued_count += 1
+
+        # Pass 2: birth unassigned peaks into longest-idle free slots (prevents tail cutoffs).
+        free_slots = np.nonzero(~used_slot)[0]
+        if free_slots.size > 0 and n_p > 0:
+            free_order = free_slots[np.argsort(-idle_age[free_slots])]
+            free_idx = 0
+            for p in range(n_p):
+                if used_peak[p]:
+                    continue
+                if free_idx >= free_order.size:
+                    break
+                s = free_order[free_idx]
+                free_idx += 1
+                used_slot[s] = True
+                slot_freqs[fi, s] = freqs[p]
+                slot_mags[fi, s] = mags[p]
+                idle_age[s] = 0
+
+        # Increment idle age for unused slots.
+        unused_slots = ~used_slot
+        idle_age[unused_slots] += 1
+        prev_freq = slot_freqs[fi]
+        prev_mag = slot_mags[fi]
+
+    cont_rate = (continued_count / total_active_prev * 100.0) if total_active_prev > 0 else 0.0
+    return slot_freqs, slot_mags, cont_rate
 
 
 def convert_audio_to_bin(
@@ -120,100 +196,120 @@ def convert_audio_to_bin(
     max_freq: float = MAX_FREQ_HZ,
     min_spacing_bins: int = MIN_PEAK_SPACING_BINS,
 ) -> dict[str, float | int]:
-    """Run Sines + Noise (SMS) STFT decomposition and write packed .bin file."""
+    """Run HPSS + offline partial tracking + 8-band percussive noise extraction."""
     hop_length = max(1, round(sample_rate / fps))
 
     print(f"Loading {input_path} (mono, {sample_rate} Hz)...")
     y, sr = librosa.load(str(input_path), sr=sample_rate, mono=True)
     duration = float(librosa.get_duration(y=y, sr=sr))
 
-    print(
-        f"Running STFT (n_fft={n_fft}, win_length={WIN_LENGTH}, hop_length={hop_length}, target_fps={fps}, window=hann)..."
-    )
-    stft_matrix = librosa.stft(
-        y, n_fft=n_fft, win_length=WIN_LENGTH, hop_length=hop_length, window="hann"
-    )
-    raw_magnitudes = np.abs(stft_matrix)  # used for sharp transient noise residual
+    print("Running HPSS (separating harmonic vs percussive stems)...")
+    y_harm, y_perc = librosa.effects.hpss(y, margin=(1.5, 1.5))
 
-    # 3-frame temporal smoothing for clean harmonic peak tracking without 1-frame blips.
-    if raw_magnitudes.shape[1] >= 3:
-        smooth_magnitudes = raw_magnitudes.copy()
-        smooth_magnitudes[:, 1:-1] = (
-            0.2 * raw_magnitudes[:, :-2]
-            + 0.6 * raw_magnitudes[:, 1:-1]
-            + 0.2 * raw_magnitudes[:, 2:]
+    print(
+        f"Running harmonic STFT (n_fft={n_fft}, win_length={WIN_LENGTH}, hop_length={hop_length})..."
+    )
+    harm_stft = librosa.stft(
+        y_harm, n_fft=n_fft, win_length=WIN_LENGTH, hop_length=hop_length, window="hann"
+    )
+    harm_raw = np.abs(harm_stft)
+
+    # Gentle 3-frame smoothing on harmonic stem keeps sustained notes/vocals rock-solid.
+    if harm_raw.shape[1] >= 3:
+        harm_smooth = harm_raw.copy()
+        harm_smooth[:, 1:-1] = (
+            0.2 * harm_raw[:, :-2] + 0.6 * harm_raw[:, 1:-1] + 0.2 * harm_raw[:, 2:]
         )
     else:
-        smooth_magnitudes = raw_magnitudes
+        harm_smooth = harm_raw
 
-    log_magnitudes = np.log(smooth_magnitudes + 1e-12)
-    freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
-
+    log_harm = np.log(harm_smooth + 1e-12)
+    harm_freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
     rank_weights = np.where(
-        freqs <= 1800.0,
+        harm_freqs <= 2000.0,
         1.0,
-        np.clip(1.0 - (freqs - 1800.0) / 3500.0, 0.4, 1.0),
+        np.clip(1.0 - (harm_freqs - 2000.0) / 3600.0, 0.45, 1.0),
     ).astype(np.float32)
 
-    n_bins, n_frames = smooth_magnitudes.shape
+    n_bins, n_frames = harm_smooth.shape
     if n_frames == 0:
         raise ValueError("Input audio produced 0 STFT frames.")
 
     min_bin = max(1, int(np.ceil(min_freq * n_fft / sr)))
     max_bin = min(n_bins - 2, int(np.floor(max_freq * n_fft / sr)))
 
-    band_masks = [
-        (freqs >= lo) & (freqs < hi) for (lo, hi) in NOISE_BANDS
-    ]
-
-    all_freqs = np.zeros((n_frames, voices), dtype=np.float32)
-    all_mags = np.zeros((n_frames, voices), dtype=np.float32)
-    all_noise = np.zeros((n_frames, len(NOISE_BANDS)), dtype=np.float32)
-
     print(
-        f"Extracting {voices} interpolated harmonic peaks + {len(NOISE_BANDS)} residual noise bands/frame..."
+        f"Running percussive STFT (n_fft={PERC_N_FFT}, win_length={PERC_WIN_LENGTH}, hop_length={hop_length})..."
     )
-    for frame_i in range(n_frames):
+    perc_stft = librosa.stft(
+        y_perc,
+        n_fft=PERC_N_FFT,
+        win_length=PERC_WIN_LENGTH,
+        hop_length=hop_length,
+        window="hann",
+    )
+    perc_mag = np.abs(perc_stft)
+    perc_freqs = librosa.fft_frequencies(sr=sr, n_fft=PERC_N_FFT)
+    n_perc_frames = perc_mag.shape[1]
+
+    perc_band_masks = [(perc_freqs >= lo) & (perc_freqs < hi) for (lo, hi) in NOISE_BANDS]
+    harm_band_masks = [(harm_freqs >= lo) & (harm_freqs < hi) for (lo, hi) in NOISE_BANDS]
+
+    print(f"Extracting peaks ({voices}/frame) and 8-band noise envelopes...")
+    frame_peaks: list[tuple[np.ndarray, np.ndarray]] = []
+    all_noise = np.zeros((n_frames, NOISE_BAND_COUNT), dtype=np.float32)
+
+    for fi in range(n_frames):
         f_row, m_row, selected_bins = _extract_frame_peaks(
-            smooth_magnitudes[:, frame_i],
-            log_magnitudes[:, frame_i],
+            harm_smooth[:, fi],
+            log_harm[:, fi],
             rank_weights,
             sr=sr,
             n_fft=n_fft,
             min_bin=min_bin,
             max_bin=max_bin,
-            voices=voices,
+            max_peaks=voices,
             min_spacing=min_spacing_bins,
         )
-        all_freqs[frame_i] = f_row
-        all_mags[frame_i] = m_row
+        frame_peaks.append((f_row, m_row))
 
-        # Mask out captured harmonic main lobes from the raw frame to measure residual noise energy.
-        residual = raw_magnitudes[:, frame_i].copy()
+        # Subtle harmonic residual for breathy vocal consonants above 2 kHz.
+        residual = harm_raw[:, fi].copy()
         for sb in selected_bins:
             lo_i = max(0, sb - PEAK_MASK_HALF_WIDTH)
             hi_i = min(n_bins, sb + PEAK_MASK_HALF_WIDTH + 1)
             residual[lo_i:hi_i] = 0.0
 
-        for bi, mask in enumerate(band_masks):
-            band_vals = residual[mask]
-            if band_vals.size > 0:
-                all_noise[frame_i, bi] = float(np.sqrt(np.mean(band_vals * band_vals)))
+        pfi = min(fi, n_perc_frames - 1)
+        for bi in range(NOISE_BAND_COUNT):
+            p_vals = perc_mag[perc_band_masks[bi], pfi]
+            p_rms = float(np.sqrt(np.mean(p_vals * p_vals))) if p_vals.size > 0 else 0.0
+            # Blend in 25% of harmonic upper-band residual for realistic vocal air.
+            if bi >= 4:
+                h_vals = residual[harm_band_masks[bi]]
+                h_rms = float(np.sqrt(np.mean(h_vals * h_vals))) if h_vals.size > 0 else 0.0
+                all_noise[fi, bi] = p_rms + 0.25 * h_rms
+            else:
+                all_noise[fi, bi] = p_rms
 
-    # Normalize harmonic peaks at p98.5.
-    active_mags = all_mags[all_mags > 0.0]
+    print("Tracking continuous sinusoidal partials into persistent slots 0..127...")
+    slot_freqs, slot_mags, cont_rate = _track_partials_into_slots(frame_peaks, voices)
+    print(f"Partial continuity rate: {cont_rate:.1f}% of active voice-frames continued cleanly")
+
+    # Normalize harmonic amplitudes at p98.5.
+    active_mags = slot_mags[slot_mags > 0.0]
     if active_mags.size > 0:
         norm_ref = float(np.percentile(active_mags, 98.5))
         if norm_ref <= 0.0:
             norm_ref = float(np.max(active_mags))
-        top_amps = np.clip(np.rint((all_mags / norm_ref) * 255.0), 0, 255).astype(np.uint8)
+        top_amps = np.clip(np.rint((slot_mags / norm_ref) * 255.0), 0, 255).astype(np.uint8)
         top_amps[top_amps < NOISE_GATE_U8] = 0
     else:
-        top_amps = np.zeros_like(all_mags, dtype=np.uint8)
+        top_amps = np.zeros_like(slot_mags, dtype=np.uint8)
 
-    # Normalize each residual noise band independently at p99.0.
+    # Normalize each of the 8 noise bands independently at p99.0.
     noise_u8 = np.zeros_like(all_noise, dtype=np.uint8)
-    for bi in range(len(NOISE_BANDS)):
+    for bi in range(NOISE_BAND_COUNT):
         col = all_noise[:, bi]
         nz = col[col > 0.0]
         if nz.size > 0:
@@ -223,25 +319,24 @@ def convert_audio_to_bin(
                 q[q < NOISE_BAND_GATE_U8] = 0
                 noise_u8[:, bi] = q
 
-    freq_q = np.clip(np.rint(all_freqs * FREQ_SCALE), 0, 65535).astype(np.uint16)
+    freq_q = np.clip(np.rint(slot_freqs * FREQ_SCALE), 0, 65535).astype(np.uint16)
     freq_q[top_amps == 0] = 0
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     voice_packer = struct.Struct("<HB")
-    noise_packer = struct.Struct("<BBB")
-    frame_stride = voices * BYTES_PER_VOICE + len(NOISE_BANDS)
+    noise_packer = struct.Struct(f"<{NOISE_BAND_COUNT}B")
+    frame_stride = voices * BYTES_PER_VOICE + NOISE_BAND_COUNT
     packed = bytearray(n_frames * frame_stride)
 
     offset = 0
-    for frame_i in range(n_frames):
-        f_row_q = freq_q[frame_i]
-        a_row = top_amps[frame_i]
+    for fi in range(n_frames):
+        f_row_q = freq_q[fi]
+        a_row = top_amps[fi]
         for v in range(voices):
             voice_packer.pack_into(packed, offset, int(f_row_q[v]), int(a_row[v]))
             offset += BYTES_PER_VOICE
-        n_row = noise_u8[frame_i]
-        noise_packer.pack_into(packed, offset, int(n_row[0]), int(n_row[1]), int(n_row[2]))
-        offset += 3
+        noise_packer.pack_into(packed, offset, *(int(x) for x in noise_u8[fi]))
+        offset += NOISE_BAND_COUNT
 
     output_path.write_bytes(packed)
 
@@ -253,6 +348,7 @@ def convert_audio_to_bin(
         "hop_length": hop_length,
         "bytes": len(packed),
         "bytes_per_frame": frame_stride,
+        "continuity_pct": cont_rate,
     }
 
 
@@ -277,7 +373,7 @@ def serve_directory(directory: Path, host: str, port: int) -> None:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Convert an MP3 file into Sines + Noise binary frames for Roblox."
+        description="Convert an MP3 into HPSS + partial-tracked Sines + 8-band Noise binary frames."
     )
     parser.add_argument("input", type=Path, help="Path to input .mp3 audio file.")
     parser.add_argument(
@@ -294,13 +390,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--n-fft",
         type=int,
         default=N_FFT,
-        help=f"STFT FFT window size (default: {N_FFT}).",
+        help=f"Harmonic STFT FFT window size (default: {N_FFT}).",
     )
     parser.add_argument(
         "--voices",
         type=int,
         default=VOICES_PER_FRAME,
-        help=f"Top harmonic peaks per frame (default: {VOICES_PER_FRAME}).",
+        help=f"Persistent harmonic partial slots per frame (default: {VOICES_PER_FRAME}).",
     )
     parser.add_argument(
         "--serve",
@@ -341,6 +437,7 @@ def main(argv: list[str] | None = None) -> int:
         f"Wrote {output_path} ({stats['bytes']:,} bytes, "
         f"{stats['frames']} frames @ {stats['fps']} fps, "
         f"{stats['bytes_per_frame']} bytes/frame, "
+        f"{stats['continuity_pct']:.1f}% partial continuity, "
         f"{stats['duration_s']:.2f}s audio)"
     )
 

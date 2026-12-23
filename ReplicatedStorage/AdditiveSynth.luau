@@ -9,23 +9,29 @@ local NOISE_ASSET_ID = "rbxassetid://137248396516271"
 local BASE_FREQUENCY = 440
 local VOICE_COUNT = 128
 local BYTES_PER_VOICE = 3
-local NOISE_BAND_COUNT = 3
+local NOISE_BAND_COUNT = 8
 local NOISE_BYTE_OFFSET = VOICE_COUNT * BYTES_PER_VOICE -- 384
-local FRAME_STRIDE = NOISE_BYTE_OFFSET + NOISE_BAND_COUNT -- 387
+local FRAME_STRIDE = NOISE_BYTE_OFFSET + NOISE_BAND_COUNT -- 392
 local FREQ_SCALE_INV = 0.25 -- uint16 quarter-Hz -> Hz
 local DEFAULT_FPS = 60
 local DEFAULT_MASTER_VOLUME = 1.0
-local TARGET_GAIN = 0.90
-local MAX_SUM_VOLUME = 3.6
-local MAX_RMS_VOLUME = 0.78
-local FREQ_MATCH_RATIO = 0.035
+local DEFAULT_SINE_MIX = 1.0
+local DEFAULT_NOISE_MIX = 1.0
+local TARGET_GAIN = 0.95
+local MAX_SUM_VOLUME = 3.8
+local MAX_RMS_VOLUME = 0.82
 local MIN_SPEED = 0.05
 local MAX_SPEED = 16.0
 
 local NOISE_BAND_CONFIGS = {
-	{ name = "Noise_Mid", frequency = 725, q = 0.75, gain = 0.14 },
-	{ name = "Noise_Pres", frequency = 2350, q = 0.85, gain = 0.16 },
-	{ name = "Noise_Air", frequency = 6200, q = 0.75, gain = 0.24 },
+	{ name = "Noise_1_Kick", frequency = 226, q = 1.1, gain = 0.20 },
+	{ name = "Noise_2_Body", frequency = 438, q = 1.1, gain = 0.16 },
+	{ name = "Noise_3_Clap", frequency = 812, q = 1.1, gain = 0.14 },
+	{ name = "Noise_4_Snap", frequency = 1483, q = 1.1, gain = 0.13 },
+	{ name = "Noise_5_Pres", frequency = 2608, q = 1.1, gain = 0.14 },
+	{ name = "Noise_6_Sizzle", frequency = 4205, q = 1.1, gain = 0.16 },
+	{ name = "Noise_7_Hat", frequency = 6203, q = 1.2, gain = 0.18 },
+	{ name = "Noise_8_Air", frequency = 8602, q = 1.1, gain = 0.20 },
 }
 
 export type SynthOptions = {
@@ -33,6 +39,8 @@ export type SynthOptions = {
 	noiseAssetId: string?,
 	targetPart: BasePart?,
 	masterVolume: number?,
+	sineMix: number?,
+	noiseMix: number?,
 	fps: number?,
 }
 
@@ -52,10 +60,6 @@ export type AdditiveSynth = {
 	_voiceVol: { number },
 	_targetFreq: { number },
 	_targetVol: { number },
-	_usedVoice: { boolean },
-	_usedBin: { boolean },
-	_binFreq: { number },
-	_binAmp: { number },
 	_container: Folder,
 	_emitter: AudioEmitter?,
 	_listener: AudioListener?,
@@ -66,6 +70,8 @@ export type AdditiveSynth = {
 	_totalFrames: number?,
 	_fps: number,
 	_masterVolume: number,
+	_sineMix: number,
+	_noiseMix: number,
 	_playing: boolean,
 	_connection: RBXScriptConnection?,
 	_lastFrameIndex: number,
@@ -76,6 +82,8 @@ export type AdditiveSynth = {
 	stop: (self: AdditiveSynth) -> (),
 	silence: (self: AdditiveSynth) -> (),
 	setMasterVolume: (self: AdditiveSynth, volume: number) -> (),
+	setSineMix: (self: AdditiveSynth, mix: number) -> (),
+	setNoiseMix: (self: AdditiveSynth, mix: number) -> (),
 	destroy: (self: AdditiveSynth) -> (),
 }
 
@@ -95,6 +103,8 @@ function AdditiveSynth.new(options: SynthOptions?): AdditiveSynth
 	local sineAssetId = opts.sineAssetId or SINE_ASSET_ID
 	local noiseAssetId = opts.noiseAssetId or NOISE_ASSET_ID
 	local masterVolume = opts.masterVolume or DEFAULT_MASTER_VOLUME
+	local sineMix = opts.sineMix or DEFAULT_SINE_MIX
+	local noiseMix = opts.noiseMix or DEFAULT_NOISE_MIX
 	local fps = opts.fps or DEFAULT_FPS
 	local targetPart = opts.targetPart
 
@@ -144,16 +154,12 @@ function AdditiveSynth.new(options: SynthOptions?): AdditiveSynth
 		targetSink = newOutput
 	end
 
-	-- 128 pooled looping 440 Hz sine wave voices
+	-- 128 pre-tracked looping 440 Hz sine wave partial slots
 	local voices: { AudioPlayer } = table.create(VOICE_COUNT)
 	local voiceFreq: { number } = table.create(VOICE_COUNT, BASE_FREQUENCY)
 	local voiceVol: { number } = table.create(VOICE_COUNT, 0)
 	local targetFreq: { number } = table.create(VOICE_COUNT, BASE_FREQUENCY)
 	local targetVol: { number } = table.create(VOICE_COUNT, 0)
-	local usedVoice: { boolean } = table.create(VOICE_COUNT, false)
-	local usedBin: { boolean } = table.create(VOICE_COUNT, false)
-	local binFreq: { number } = table.create(VOICE_COUNT, 0)
-	local binAmp: { number } = table.create(VOICE_COUNT, 0)
 
 	for i = 1, VOICE_COUNT do
 		local player = Instance.new("AudioPlayer")
@@ -169,7 +175,7 @@ function AdditiveSynth.new(options: SynthOptions?): AdditiveSynth
 		voices[i] = player
 	end
 
-	-- 3 bandpass-filtered white noise channels for percussion, breath, and air
+	-- 8 log-spaced bandpass-filtered white noise bands for HPSS percussion & vocal air
 	local noisePlayers: { AudioPlayer } = table.create(NOISE_BAND_COUNT)
 	local noiseVol: { number } = table.create(NOISE_BAND_COUNT, 0)
 	local noiseTargetVol: { number } = table.create(NOISE_BAND_COUNT, 0)
@@ -207,10 +213,6 @@ function AdditiveSynth.new(options: SynthOptions?): AdditiveSynth
 		_voiceVol = voiceVol,
 		_targetFreq = targetFreq,
 		_targetVol = targetVol,
-		_usedVoice = usedVoice,
-		_usedBin = usedBin,
-		_binFreq = binFreq,
-		_binAmp = binAmp,
 		_container = container,
 		_emitter = emitter,
 		_listener = listener,
@@ -221,6 +223,8 @@ function AdditiveSynth.new(options: SynthOptions?): AdditiveSynth
 		_totalFrames = nil,
 		_fps = fps,
 		_masterVolume = masterVolume,
+		_sineMix = sineMix,
+		_noiseMix = noiseMix,
 		_playing = false,
 		_connection = nil,
 		_lastFrameIndex = -1,
@@ -276,6 +280,14 @@ function AdditiveSynth.setMasterVolume(self: AdditiveSynth, volume: number)
 	self._masterVolume = math.clamp(volume, 0, 3)
 end
 
+function AdditiveSynth.setSineMix(self: AdditiveSynth, mix: number)
+	self._sineMix = math.clamp(mix, 0, 2)
+end
+
+function AdditiveSynth.setNoiseMix(self: AdditiveSynth, mix: number)
+	self._noiseMix = math.clamp(mix, 0, 2)
+end
+
 local function findChunkForFrame(chunks: { [number]: ChunkEntry }, frameIndex: number): ChunkEntry?
 	for _, chunk in chunks do
 		if frameIndex >= chunk.startFrame and frameIndex < chunk.startFrame + chunk.frameCount then
@@ -285,116 +297,62 @@ local function findChunkForFrame(chunks: { [number]: ChunkEntry }, frameIndex: n
 	return nil
 end
 
+-- O(128) direct slot assignment: partials are already continuously tracked offline in Python!
 local function updateTargets(self: AdditiveSynth, chunk: ChunkEntry, localFrame: number)
 	local buf = chunk.data
 	local baseOffset = localFrame * FRAME_STRIDE
 
-	local binFreq = self._binFreq
-	local binAmp = self._binAmp
-	local usedVoice = self._usedVoice
-	local usedBin = self._usedBin
 	local voiceFreq = self._voiceFreq
 	local voiceVol = self._voiceVol
 	local targetFreq = self._targetFreq
 	local targetVol = self._targetVol
-	local master = self._masterVolume
 
-	-- 1. Read 128 harmonic sine peaks (quarter-Hz freq, linear amp).
+	local master = self._masterVolume
+	local sineMaster = master * self._sineMix
+	local noiseMaster = master * self._noiseMix
+
+	-- First pass: read amplitudes and compute RMS/peak-limited gain ceiling.
 	local sumAmp = 0
 	local sumSq = 0
-	for b = 1, VOICE_COUNT do
-		local voiceOffset = baseOffset + (b - 1) * BYTES_PER_VOICE
-		local freq = buffer.readu16(buf, voiceOffset) * FREQ_SCALE_INV
+	for i = 1, VOICE_COUNT do
+		local voiceOffset = baseOffset + (i - 1) * BYTES_PER_VOICE
+		local rawFreq = buffer.readu16(buf, voiceOffset)
 		local rawAmp = buffer.readu8(buf, voiceOffset + 2)
-
-		binFreq[b] = freq
-		if freq > 0 and rawAmp > 0 then
+		if rawFreq > 0 and rawAmp > 0 then
 			local amp = rawAmp / 255
-			binAmp[b] = amp
+			targetVol[i] = amp
+			targetFreq[i] = rawFreq * FREQ_SCALE_INV
 			sumAmp += amp
 			sumSq += amp * amp
+			-- Snap pitch immediately on note birth from silence (zero slide chirp).
+			if voiceVol[i] < 0.004 then
+				voiceFreq[i] = targetFreq[i]
+			end
 		else
-			binAmp[b] = 0
+			targetVol[i] = 0
 		end
-		usedVoice[b] = false
-		usedBin[b] = false
 	end
 
-	-- 2. Read 3 residual noise band amplitudes (mid/snare, presence/breath, air/hi-hats).
-	local noiseTargetVol = self._noiseTargetVol
-	for i = 1, NOISE_BAND_COUNT do
-		local nRaw = buffer.readu8(buf, baseOffset + NOISE_BYTE_OFFSET + (i - 1))
-		noiseTargetVol[i] = math.clamp((nRaw / 255) * NOISE_BAND_CONFIGS[i].gain * master, 0, 1)
-	end
-
-	-- RMS + peak limiter so output stays loud, clear, and distortion-free.
 	local scale = 0
 	if sumAmp > 0 then
 		local rms = math.sqrt(sumSq)
-		local peakCap = (MAX_SUM_VOLUME * master) / sumAmp
-		local rmsCap = (MAX_RMS_VOLUME * master) / rms
-		scale = math.min(TARGET_GAIN * master, peakCap, rmsCap)
+		local peakCap = (MAX_SUM_VOLUME * sineMaster) / sumAmp
+		local rmsCap = (MAX_RMS_VOLUME * sineMaster) / rms
+		scale = math.min(TARGET_GAIN * sineMaster, peakCap, rmsCap)
 	end
 
-	-- Pass 1: Keep active voices locked onto matching harmonic frequencies (zero pitch jump).
-	for b = 1, VOICE_COUNT do
-		local f = binFreq[b]
-		local a = binAmp[b]
-		if a <= 0 then
-			continue
-		end
-
-		local bestVoice = 0
-		local bestDiff = f * FREQ_MATCH_RATIO
-
-		for v = 1, VOICE_COUNT do
-			if not usedVoice[v] and voiceVol[v] > 0.002 then
-				local diff = math.abs(voiceFreq[v] - f)
-				if diff < bestDiff then
-					bestDiff = diff
-					bestVoice = v
-				end
-			end
-		end
-
-		if bestVoice ~= 0 then
-			usedVoice[bestVoice] = true
-			usedBin[b] = true
-			targetFreq[bestVoice] = f
-			targetVol[bestVoice] = math.clamp(a * scale, 0, 1)
+	for i = 1, VOICE_COUNT do
+		local tv = targetVol[i]
+		if tv > 0 then
+			targetVol[i] = math.clamp(tv * scale, 0, 1)
 		end
 	end
 
-	-- Pass 2: Assign remaining peaks to the quietest free voices.
-	for b = 1, VOICE_COUNT do
-		if usedBin[b] or binAmp[b] <= 0 then
-			continue
-		end
-
-		local quietestVoice = 0
-		local quietestVol = math.huge
-		for v = 1, VOICE_COUNT do
-			if not usedVoice[v] and voiceVol[v] < quietestVol then
-				quietestVol = voiceVol[v]
-				quietestVoice = v
-			end
-		end
-
-		if quietestVoice ~= 0 then
-			usedVoice[quietestVoice] = true
-			usedBin[b] = true
-			targetFreq[quietestVoice] = binFreq[b]
-			targetVol[quietestVoice] = math.clamp(binAmp[b] * scale, 0, 1)
-			if voiceVol[quietestVoice] < 0.005 then
-				voiceFreq[quietestVoice] = binFreq[b]
-			end
-		end
-	end
-
-	for v = 1, VOICE_COUNT do
-		if not usedVoice[v] then
-			targetVol[v] = 0
-		end
+	-- Update the 8 percussive + vocal-air noise bands.
+	local noiseTargetVol = self._noiseTargetVol
+	for i = 1, NOISE_BAND_COUNT do
+		local nRaw = buffer.readu8(buf, baseOffset + NOISE_BYTE_OFFSET + (i - 1))
+		noiseTargetVol[i] = math.clamp((nRaw / 255) * NOISE_BAND_CONFIGS[i].gain * noiseMaster, 0, 1)
 	end
 end
 
@@ -406,8 +364,8 @@ local function stepVoices(self: AdditiveSynth, dt: number)
 	local targetVol = self._targetVol
 
 	local attackAlpha = math.clamp(dt * 55, 0, 1)
-	local releaseAlpha = math.clamp(dt * 34, 0, 1)
-	local freqAlpha = math.clamp(dt * 42, 0, 1)
+	local releaseAlpha = math.clamp(dt * 32, 0, 1)
+	local freqAlpha = math.clamp(dt * 45, 0, 1)
 
 	for i = 1, VOICE_COUNT do
 		local curV = voiceVol[i]
@@ -421,7 +379,7 @@ local function stepVoices(self: AdditiveSynth, dt: number)
 
 		local curF = voiceFreq[i]
 		local tgtF = targetFreq[i]
-		local newF = if curV < 0.005 then tgtF else curF + (tgtF - curF) * freqAlpha
+		local newF = if curV < 0.004 then tgtF else curF + (tgtF - curF) * freqAlpha
 		voiceFreq[i] = newF
 
 		local player = voices[i]
@@ -433,16 +391,18 @@ local function stepVoices(self: AdditiveSynth, dt: number)
 		end
 	end
 
-	-- Fast transient response on the 3 filtered noise bands
+	-- Crisp transient response on the 8 percussive noise bands.
 	local noisePlayers = self._noisePlayers
 	local noiseVol = self._noiseVol
 	local noiseTargetVol = self._noiseTargetVol
-	local noiseAlpha = math.clamp(dt * 60, 0, 1)
+	local noiseAttack = math.clamp(dt * 75, 0, 1)
+	local noiseRelease = math.clamp(dt * 45, 0, 1)
 
 	for i = 1, NOISE_BAND_COUNT do
 		local curN = noiseVol[i]
 		local tgtN = noiseTargetVol[i]
-		local newN = curN + (tgtN - curN) * noiseAlpha
+		local nAlpha = if tgtN > curN then noiseAttack else noiseRelease
+		local newN = curN + (tgtN - curN) * nAlpha
 		if newN < 0.001 and tgtN == 0 then
 			newN = 0
 		end

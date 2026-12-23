@@ -9,10 +9,13 @@ local BASE_FREQUENCY = 440
 local VOICE_COUNT = 64
 local BYTES_PER_VOICE = 3
 local FRAME_STRIDE = VOICE_COUNT * BYTES_PER_VOICE
+local FREQ_SCALE_INV = 0.25 -- uint16 quarter-Hz -> Hz
 local DEFAULT_FPS = 60
-local DEFAULT_MASTER_VOLUME = 2.0
-local MAX_SUM_VOLUME = 6.0
-local FREQ_MATCH_RATIO = 0.08
+local DEFAULT_MASTER_VOLUME = 1.0
+local TARGET_GAIN = 0.45
+local MAX_SUM_VOLUME = 1.6
+local MAX_RMS_VOLUME = 0.38
+local FREQ_MATCH_RATIO = 0.04
 local MIN_SPEED = 0.05
 local MAX_SPEED = 16.0
 
@@ -216,7 +219,7 @@ function AdditiveSynth.silence(self: AdditiveSynth)
 end
 
 function AdditiveSynth.setMasterVolume(self: AdditiveSynth, volume: number)
-	self._masterVolume = math.clamp(volume, 0, 5)
+	self._masterVolume = math.clamp(volume, 0, 3)
 end
 
 local function findChunkForFrame(chunks: { [number]: ChunkEntry }, frameIndex: number): ChunkEntry?
@@ -241,18 +244,20 @@ local function updateTargets(self: AdditiveSynth, chunk: ChunkEntry, localFrame:
 	local targetFreq = self._targetFreq
 	local targetVol = self._targetVol
 
-	-- Read and dynamically shape the frame amplitudes (lifts quiet bins cleanly).
+	-- Read linear amplitudes and quarter-Hz interpolated peak frequencies.
 	local sumAmp = 0
+	local sumSq = 0
 	for b = 1, VOICE_COUNT do
 		local voiceOffset = baseOffset + (b - 1) * BYTES_PER_VOICE
-		local freq = buffer.readu16(buf, voiceOffset)
+		local freq = buffer.readu16(buf, voiceOffset) * FREQ_SCALE_INV
 		local rawAmp = buffer.readu8(buf, voiceOffset + 2)
 
 		binFreq[b] = freq
 		if freq > 0 and rawAmp > 0 then
-			local shaped = math.sqrt(rawAmp / 255)
-			binAmp[b] = shaped
-			sumAmp += shaped
+			local amp = rawAmp / 255
+			binAmp[b] = amp
+			sumAmp += amp
+			sumSq += amp * amp
 		else
 			binAmp[b] = 0
 		end
@@ -260,11 +265,17 @@ local function updateTargets(self: AdditiveSynth, chunk: ChunkEntry, localFrame:
 		usedBin[b] = false
 	end
 
-	-- Keep total summed volume loud and crisp without clipping.
-	local maxSum = MAX_SUM_VOLUME * self._masterVolume
-	local scale = if sumAmp > 0 then math.min(self._masterVolume * 0.32, maxSum / sumAmp) else 0
+	-- RMS + peak limiter so output stays loud, clear, and distortion-free.
+	local master = self._masterVolume
+	local scale = 0
+	if sumAmp > 0 then
+		local rms = math.sqrt(sumSq)
+		local peakCap = (MAX_SUM_VOLUME * master) / sumAmp
+		local rmsCap = (MAX_RMS_VOLUME * master) / rms
+		scale = math.min(TARGET_GAIN * master, peakCap, rmsCap)
+	end
 
-	-- Pass 1: Keep active voices locked onto nearby frequencies (prevents pitch-jumping clicks).
+	-- Pass 1: Keep active voices locked onto matching harmonic frequencies (zero pitch jump).
 	for b = 1, VOICE_COUNT do
 		local f = binFreq[b]
 		local a = binAmp[b]
@@ -293,7 +304,7 @@ local function updateTargets(self: AdditiveSynth, chunk: ChunkEntry, localFrame:
 		end
 	end
 
-	-- Pass 2: Assign remaining bins to the quietest free voices.
+	-- Pass 2: Assign remaining peaks to the quietest free voices.
 	for b = 1, VOICE_COUNT do
 		if usedBin[b] or binAmp[b] <= 0 then
 			continue
@@ -313,14 +324,14 @@ local function updateTargets(self: AdditiveSynth, chunk: ChunkEntry, localFrame:
 			usedBin[b] = true
 			targetFreq[quietestVoice] = binFreq[b]
 			targetVol[quietestVoice] = math.clamp(binAmp[b] * scale, 0, 1)
-			-- Snap pitch immediately when restarting a silent voice.
+			-- Snap pitch immediately when starting from silence.
 			if voiceVol[quietestVoice] < 0.005 then
 				voiceFreq[quietestVoice] = binFreq[b]
 			end
 		end
 	end
 
-	-- Fade out unmatched voices smoothly to zero.
+	-- Smoothly fade out unmatched voices.
 	for v = 1, VOICE_COUNT do
 		if not usedVoice[v] then
 			targetVol[v] = 0
@@ -335,8 +346,8 @@ local function stepVoices(self: AdditiveSynth, dt: number)
 	local targetFreq = self._targetFreq
 	local targetVol = self._targetVol
 
-	local volAlpha = math.clamp(dt * 30, 0, 1)
-	local freqAlpha = math.clamp(dt * 35, 0, 1)
+	local volAlpha = math.clamp(dt * 28, 0, 1)
+	local freqAlpha = math.clamp(dt * 30, 0, 1)
 
 	for i = 1, VOICE_COUNT do
 		local curV = voiceVol[i]

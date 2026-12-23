@@ -3,10 +3,12 @@
 
 Binary format (little-endian, headerless stream of frames):
   - Sample rate during STFT: 22050 Hz (mono)
-  - FFT window size: 2048
+  - FFT window size: 4096 (Hann window, 5.38 Hz bin spacing)
   - Frame rate: 60 fps (hop_length = round(22050 / 60) = 368)
-  - Voices per frame: 64 loudest frequency bins
-  - Bytes per voice: 3 bytes -> struct.pack("<HB", freq_hz, amplitude_u8)
+  - Peak picking: true local maxima with non-maximum suppression + log-parabolic interpolation
+  - Voices per frame: top 64 cleanest frequency peaks (30..7040 Hz)
+  - Bytes per voice: 3 bytes -> struct.pack("<HB", freq_quarter_hz, amplitude_u8)
+    where freq_hz = freq_quarter_hz * 0.25 (0.25 Hz resolution up to 16,383.75 Hz)
   - Bytes per frame: 64 * 3 = 192 bytes
   - Bytes per second: 192 * 60 = 11,520 bytes (10s chunk = 115,200 bytes)
 """
@@ -26,11 +28,77 @@ import librosa
 import numpy as np
 
 SAMPLE_RATE = 22050
-N_FFT = 2048
+N_FFT = 4096
 FPS = 60
 VOICES_PER_FRAME = 64
 BYTES_PER_VOICE = 3
 BYTES_PER_FRAME = VOICES_PER_FRAME * BYTES_PER_VOICE
+FREQ_SCALE = 4.0  # quarter-Hz fixed-point encoding in uint16
+MIN_FREQ_HZ = 30.0
+MAX_FREQ_HZ = 7040.0  # 16.0 * 440 Hz (safe AudioPlayer.PlaybackSpeed ceiling)
+MIN_PEAK_SPACING_BINS = 3  # ~16.1 Hz minimum spacing to prevent beating/warble
+NOISE_GATE_U8 = 3
+
+
+def _extract_frame_peaks(
+    mag_frame: np.ndarray,
+    log_mag_frame: np.ndarray,
+    *,
+    sr: int,
+    n_fft: int,
+    min_bin: int,
+    max_bin: int,
+    voices: int,
+    min_spacing: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Find top-N true spectral peaks with log-magnitude parabolic interpolation."""
+    # Strict local maxima strictly within [min_bin, max_bin].
+    center = mag_frame[min_bin : max_bin + 1]
+    left = mag_frame[min_bin - 1 : max_bin]
+    right = mag_frame[min_bin + 1 : max_bin + 2]
+    is_peak = (center > left) & (center >= right) & (center > 0.0)
+    peak_bins = np.nonzero(is_peak)[0] + min_bin
+
+    if peak_bins.size == 0:
+        return np.zeros(voices, dtype=np.float32), np.zeros(voices, dtype=np.float32)
+
+    # Sort candidate peaks descending by magnitude.
+    peak_mags = mag_frame[peak_bins]
+    order = np.argsort(-peak_mags)
+    peak_bins = peak_bins[order]
+
+    # Greedy non-maximum suppression so adjacent side-lobes of one note don't beat together.
+    selected_bins: list[int] = []
+    for b in peak_bins:
+        bi = int(b)
+        if all(abs(bi - sb) >= min_spacing for sb in selected_bins):
+            selected_bins.append(bi)
+            if len(selected_bins) >= voices:
+                break
+
+    k = len(selected_bins)
+    out_freqs = np.zeros(voices, dtype=np.float32)
+    out_mags = np.zeros(voices, dtype=np.float32)
+
+    if k == 0:
+        return out_freqs, out_mags
+
+    sb_arr = np.asarray(selected_bins, dtype=np.int32)
+    alpha = log_mag_frame[sb_arr - 1]
+    beta = log_mag_frame[sb_arr]
+    gamma = log_mag_frame[sb_arr + 1]
+
+    denom = alpha - 2.0 * beta + gamma
+    delta = np.where(np.abs(denom) > 1e-12, 0.5 * (alpha - gamma) / denom, 0.0)
+    delta = np.clip(delta, -0.5, 0.5)
+
+    true_bins = sb_arr.astype(np.float64) + delta
+    true_freqs = true_bins * (sr / n_fft)
+    true_mags = np.exp(beta - 0.25 * (alpha - gamma) * delta)
+
+    out_freqs[:k] = true_freqs.astype(np.float32)
+    out_mags[:k] = true_mags.astype(np.float32)
+    return out_freqs, out_mags
 
 
 def convert_audio_to_bin(
@@ -41,9 +109,11 @@ def convert_audio_to_bin(
     n_fft: int = N_FFT,
     sample_rate: int = SAMPLE_RATE,
     voices: int = VOICES_PER_FRAME,
-    min_freq: float = 20.0,
+    min_freq: float = MIN_FREQ_HZ,
+    max_freq: float = MAX_FREQ_HZ,
+    min_spacing_bins: int = MIN_PEAK_SPACING_BINS,
 ) -> dict[str, float | int]:
-    """Run STFT on input audio, keep top-N bins per frame, and write packed .bin file."""
+    """Run STFT peak-tracking on input audio and write packed quarter-Hz .bin file."""
     hop_length = max(1, round(sample_rate / fps))
 
     print(f"Loading {input_path} (mono, {sample_rate} Hz)...")
@@ -51,57 +121,63 @@ def convert_audio_to_bin(
     duration = float(librosa.get_duration(y=y, sr=sr))
 
     print(
-        f"Running STFT (n_fft={n_fft}, hop_length={hop_length}, target_fps={fps})..."
+        f"Running STFT (n_fft={n_fft}, hop_length={hop_length}, target_fps={fps}, window=hann)..."
     )
-    stft_matrix = librosa.stft(y, n_fft=n_fft, hop_length=hop_length)
+    stft_matrix = librosa.stft(y, n_fft=n_fft, hop_length=hop_length, window="hann")
     magnitudes = np.abs(stft_matrix)  # shape: (n_bins, n_frames)
-    freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)  # shape: (n_bins,)
-
-    # Exclude DC/sub-audible bins and keep frequencies representable in uint16.
-    valid_mask = (freqs >= min_freq) & (freqs <= 65535.0)
-    magnitudes = magnitudes[valid_mask, :]
-    valid_freqs = np.rint(freqs[valid_mask]).astype(np.uint16)
+    log_magnitudes = np.log(magnitudes + 1e-12)
 
     n_bins, n_frames = magnitudes.shape
-    k = min(voices, n_bins)
-
     if n_frames == 0:
         raise ValueError("Input audio produced 0 STFT frames.")
 
-    # Transpose to (n_frames, n_bins) for fast row-wise top-k selection.
-    mag_t = magnitudes.T
+    min_bin = max(1, int(np.ceil(min_freq * n_fft / sr)))
+    max_bin = min(n_bins - 2, int(np.floor(max_freq * n_fft / sr)))
 
-    # Find indices of the top-k loudest bins per frame, sorted descending by magnitude.
-    part_idx = np.argpartition(mag_t, -k, axis=1)[:, -k:]
-    part_mags = np.take_along_axis(mag_t, part_idx, axis=1)
-    order = np.argsort(-part_mags, axis=1)
-    top_idx = np.take_along_axis(part_idx, order, axis=1)
-    top_mags = np.take_along_axis(part_mags, order, axis=1)
+    all_freqs = np.zeros((n_frames, voices), dtype=np.float32)
+    all_mags = np.zeros((n_frames, voices), dtype=np.float32)
 
-    global_max = float(np.max(top_mags))
-    if global_max > 0.0:
-        top_amps = np.clip(np.rint((top_mags / global_max) * 255.0), 0, 255).astype(
-            np.uint8
+    print(f"Extracting top {voices} interpolated peaks/frame ({min_freq:.0f}..{max_freq:.0f} Hz)...")
+    for frame_i in range(n_frames):
+        f_row, m_row = _extract_frame_peaks(
+            magnitudes[:, frame_i],
+            log_magnitudes[:, frame_i],
+            sr=sr,
+            n_fft=n_fft,
+            min_bin=min_bin,
+            max_bin=max_bin,
+            voices=voices,
+            min_spacing=min_spacing_bins,
         )
+        all_freqs[frame_i] = f_row
+        all_mags[frame_i] = m_row
+
+    # Normalize using the 99.5th percentile of active peaks so one transient doesn't crush the song.
+    active_mags = all_mags[all_mags > 0.0]
+    if active_mags.size > 0:
+        norm_ref = float(np.percentile(active_mags, 99.5))
+        if norm_ref <= 0.0:
+            norm_ref = float(np.max(active_mags))
+        top_amps = np.clip(np.rint((all_mags / norm_ref) * 255.0), 0, 255).astype(np.uint8)
+        top_amps[top_amps < NOISE_GATE_U8] = 0
     else:
-        top_amps = np.zeros_like(top_mags, dtype=np.uint8)
+        top_amps = np.zeros_like(all_mags, dtype=np.uint8)
 
-    top_freqs = valid_freqs[top_idx]
+    # Encode frequency as quarter-Hz uint16 (0.25 Hz resolution, still 3 bytes/voice!).
+    freq_q = np.clip(np.rint(all_freqs * FREQ_SCALE), 0, 65535).astype(np.uint16)
+    freq_q[top_amps == 0] = 0
 
-    # Build packed little-endian output: <HB per voice (freq uint16, amp uint8).
     output_path.parent.mkdir(parents=True, exist_ok=True)
     packer = struct.Struct("<HB")
     packed = bytearray(n_frames * voices * BYTES_PER_VOICE)
 
     offset = 0
     for frame_i in range(n_frames):
-        frame_freqs = top_freqs[frame_i]
-        frame_amps = top_amps[frame_i]
-        for v in range(k):
-            packer.pack_into(packed, offset, int(frame_freqs[v]), int(frame_amps[v]))
+        f_row_q = freq_q[frame_i]
+        a_row = top_amps[frame_i]
+        for v in range(voices):
+            packer.pack_into(packed, offset, int(f_row_q[v]), int(a_row[v]))
             offset += BYTES_PER_VOICE
-        # Zero-pad remaining voices if k < voices.
-        offset += (voices - k) * BYTES_PER_VOICE
 
     output_path.write_bytes(packed)
 
@@ -160,7 +236,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--voices",
         type=int,
         default=VOICES_PER_FRAME,
-        help=f"Top frequency bins per frame (default: {VOICES_PER_FRAME}).",
+        help=f"Top spectral peaks per frame (default: {VOICES_PER_FRAME}).",
     )
     parser.add_argument(
         "--serve",

@@ -1,34 +1,30 @@
+--@mthw
 --!strict
 
 local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
--- Fetches the compact binary STFT data from the public data-only repo (code repo is private):
--- Local fallback: "http://127.0.0.1:8080/mthw.bin"
 local AUDIO_URL = "https://raw.githubusercontent.com/twepro823-beep/roblox-audio-data/main/mthw.bin"
-
 local REMOTE_NAME = "PlayGlobalAudio"
 local FPS = 60
-local VOICE_COUNT = 192
-local BYTES_PER_VOICE = 3
-local NOISE_BAND_COUNT = 16
-local FRAME_STRIDE = VOICE_COUNT * BYTES_PER_VOICE + NOISE_BAND_COUNT
-local CHUNK_SECONDS = 10
-local CHUNK_FRAMES = FPS * CHUNK_SECONDS
-local START_DELAY_SECONDS = 1.5
-local CHUNK_SEND_INTERVAL = 0.05
+local VOICES = 192
+local NOISE_BANDS = 16
+local FRAME_BYTES = VOICES * 3 + NOISE_BANDS
+local CHUNK_FRAMES = FPS * 10
+local START_DELAY = 1.5
+local SEND_WAIT = 0.05
 
-type ChunkPacket = {
+type Chunk = {
 	chunkIndex: number,
 	startFrame: number,
 	data: buffer,
 }
 
-local function getOrCreateRemote(): RemoteEvent
-	local existing = ReplicatedStorage:FindFirstChild(REMOTE_NAME)
-	if existing and existing:IsA("RemoteEvent") then
-		return existing
+local function getRemote(): RemoteEvent
+	local found = ReplicatedStorage:FindFirstChild(REMOTE_NAME)
+	if found and found:IsA("RemoteEvent") then
+		return found
 	end
 	local remote = Instance.new("RemoteEvent")
 	remote.Name = REMOTE_NAME
@@ -36,68 +32,54 @@ local function getOrCreateRemote(): RemoteEvent
 	return remote
 end
 
-local function fetchAndChunkAudio(url: string): ({ ChunkPacket }, number)
-	local ok, response = pcall(function()
+local function loadAudio(url: string): ({ Chunk }, number)
+	local ok, body = pcall(function()
 		return HttpService:GetAsync(url)
 	end)
 	if not ok then
-		error("[AudioServer] Failed to fetch audio binary from " .. url .. ": " .. tostring(response))
+		error("audio fetch failed: " .. tostring(body))
 	end
 
-	local fullBuffer = buffer.fromstring(response)
-	local rawLength = buffer.len(fullBuffer)
-	local totalFrames = math.floor(rawLength / FRAME_STRIDE)
+	local full = buffer.fromstring(body)
+	local totalFrames = math.floor(buffer.len(full) / FRAME_BYTES)
 	if totalFrames <= 0 then
-		error("[AudioServer] Audio binary contains 0 complete frames (bytes=" .. tostring(rawLength) .. ")")
+		error("empty audio buffer")
 	end
 
-	local chunks: { ChunkPacket } = {}
-	local startFrame = 0
-	local chunkIndex = 1
+	local chunks: { Chunk } = {}
+	local frame = 0
+	local idx = 1
 
-	while startFrame < totalFrames do
-		local frameCount = math.min(CHUNK_FRAMES, totalFrames - startFrame)
-		local byteOffset = startFrame * FRAME_STRIDE
-		local byteLength = frameCount * FRAME_STRIDE
+	while frame < totalFrames do
+		local count = math.min(CHUNK_FRAMES, totalFrames - frame)
+		local len = count * FRAME_BYTES
+		local part = buffer.create(len)
+		buffer.copy(part, 0, full, frame * FRAME_BYTES, len)
 
-		local chunkBuf = buffer.create(byteLength)
-		buffer.copy(chunkBuf, 0, fullBuffer, byteOffset, byteLength)
-
-		chunks[chunkIndex] = {
-			chunkIndex = chunkIndex,
-			startFrame = startFrame,
-			data = chunkBuf,
+		chunks[idx] = {
+			chunkIndex = idx,
+			startFrame = frame,
+			data = part,
 		}
 
-		startFrame += frameCount
-		chunkIndex += 1
+		frame += count
+		idx += 1
 	end
 
 	return chunks, totalFrames
 end
 
-local remote = getOrCreateRemote()
-local chunks, totalFrames = fetchAndChunkAudio(AUDIO_URL)
+local remote = getRemote()
+local chunks, totalFrames = loadAudio(AUDIO_URL)
 local chunkCount = #chunks
-local startTime = workspace:GetServerTimeNow() + START_DELAY_SECONDS
+local startTime = workspace:GetServerTimeNow() + START_DELAY
+local sent: { [Player]: boolean } = {}
 
-print(
-	string.format(
-		"[AudioServer] Loaded %d frames (%.2fs) into %d chunks. Starting at server time %.2f",
-		totalFrames,
-		totalFrames / FPS,
-		chunkCount,
-		startTime
-	)
-)
-
-local sentPlayers: { [Player]: boolean } = {}
-
-local function sendStreamToPlayer(player: Player, firstChunkIndex: number)
-	if player.Parent ~= Players or sentPlayers[player] then
+local function streamTo(player: Player, firstChunk: number)
+	if player.Parent ~= Players or sent[player] then
 		return
 	end
-	sentPlayers[player] = true
+	sent[player] = true
 
 	remote:FireClient(player, "init", {
 		startTime = startTime,
@@ -108,44 +90,33 @@ local function sendStreamToPlayer(player: Player, firstChunkIndex: number)
 	})
 
 	task.spawn(function()
-		for i = firstChunkIndex, chunkCount do
+		for i = firstChunk, chunkCount do
 			if player.Parent ~= Players then
 				return
 			end
 			remote:FireClient(player, "chunk", chunks[i])
-			task.wait(CHUNK_SEND_INTERVAL)
+			task.wait(SEND_WAIT)
 		end
 	end)
 end
 
+local function trySend(player: Player)
+	local elapsed = workspace:GetServerTimeNow() - startTime
+	local currentFrame = math.max(0, math.floor(elapsed * FPS))
+	if currentFrame >= totalFrames then
+		return
+	end
+	streamTo(player, math.floor(currentFrame / CHUNK_FRAMES) + 1)
+end
+
 Players.PlayerRemoving:Connect(function(player: Player)
-	sentPlayers[player] = nil
+	sent[player] = nil
 end)
 
--- Client handshake: guarantees late-loading clients receive the stream exactly once.
 remote.OnServerEvent:Connect(function(player: Player, action: string)
-	if action ~= "ready" or sentPlayers[player] then
-		return
+	if action == "ready" then
+		trySend(player)
 	end
-	local elapsed = workspace:GetServerTimeNow() - startTime
-	local currentFrame = math.max(0, math.floor(elapsed * FPS))
-	if currentFrame >= totalFrames then
-		return
-	end
-
-	local firstChunkIndex = math.floor(currentFrame / CHUNK_FRAMES) + 1
-	print(string.format("[AudioServer] Client %s ready; sending from chunk %d/%d", player.Name, firstChunkIndex, chunkCount))
-	sendStreamToPlayer(player, firstChunkIndex)
 end)
 
--- Late-joiner support: send remaining chunks with the original startTime.
-Players.PlayerAdded:Connect(function(player: Player)
-	local elapsed = workspace:GetServerTimeNow() - startTime
-	local currentFrame = math.max(0, math.floor(elapsed * FPS))
-	if currentFrame >= totalFrames then
-		return
-	end
-
-	local firstChunkIndex = math.floor(currentFrame / CHUNK_FRAMES) + 1
-	sendStreamToPlayer(player, firstChunkIndex)
-end)
+Players.PlayerAdded:Connect(trySend)

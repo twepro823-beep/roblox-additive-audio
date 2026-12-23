@@ -30,14 +30,14 @@ import numpy as np
 
 SAMPLE_RATE = 22050
 N_FFT = 4096
-WIN_LENGTH = 1536  # ~69.7 ms Hann window -> 2.7x sharper transients (no echo smear)
+WIN_LENGTH = 2048  # ~92.9 ms Hann window: sweet spot for clean bass + tight rhythm
 FPS = 60
 VOICES_PER_FRAME = 64
 BYTES_PER_VOICE = 3
 BYTES_PER_FRAME = VOICES_PER_FRAME * BYTES_PER_VOICE
 FREQ_SCALE = 4.0  # quarter-Hz fixed-point encoding in uint16
-MIN_FREQ_HZ = 35.0
-MAX_FREQ_HZ = 7040.0  # 16.0 * 440 Hz (safe AudioPlayer.PlaybackSpeed ceiling)
+MIN_FREQ_HZ = 40.0
+MAX_FREQ_HZ = 3500.0  # cuts high-frequency noise chirps ("alien lasers") from hi-hats/fizz
 MIN_PEAK_SPACING_BINS = 3  # ~16.1 Hz minimum spacing to prevent beating/warble
 NOISE_GATE_U8 = 4
 
@@ -130,11 +130,28 @@ def convert_audio_to_bin(
         y, n_fft=n_fft, win_length=WIN_LENGTH, hop_length=hop_length, window="hann"
     )
     magnitudes = np.abs(stft_matrix)  # shape: (n_bins, n_frames)
+
+    # Gentle 3-frame temporal smoothing kills 1-frame random noise blips ("alien chirps")
+    # while keeping real notes, chords, and vocal lines steady.
+    if magnitudes.shape[1] >= 3:
+        smoothed = magnitudes.copy()
+        smoothed[:, 1:-1] = (
+            0.2 * magnitudes[:, :-2]
+            + 0.6 * magnitudes[:, 1:-1]
+            + 0.2 * magnitudes[:, 2:]
+        )
+        magnitudes = smoothed
+
     log_magnitudes = np.log(magnitudes + 1e-12)
     freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
 
-    # Gentle perceptual curve: keeps sub-bass intact while giving vocals/presence fair voice slots.
-    rank_weights = np.clip((freqs / 300.0) ** 0.35, 0.75, 2.2).astype(np.float32)
+    # Natural weighting: full weight on bass/chords/vocals (40..1800 Hz),
+    # gentle rolloff above 1800 Hz so unpitched hiss never steals harmonic voice slots.
+    rank_weights = np.where(
+        freqs <= 1800.0,
+        1.0,
+        np.clip(1.0 - (freqs - 1800.0) / 3000.0, 0.35, 1.0),
+    ).astype(np.float32)
 
     n_bins, n_frames = magnitudes.shape
     if n_frames == 0:

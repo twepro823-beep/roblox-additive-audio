@@ -4,9 +4,9 @@ local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
--- Fetches the compact binary STFT data directly from GitHub (more compact than Base64):
+-- Fetches the compact binary STFT data from the public data-only repo (code repo is private):
 -- Local fallback: "http://127.0.0.1:8080/mthw.bin"
-local AUDIO_URL = "https://raw.githubusercontent.com/twepro823-beep/roblox-additive-audio/main/audio/mthw.bin"
+local AUDIO_URL = "https://raw.githubusercontent.com/twepro823-beep/roblox-audio-data/main/mthw.bin"
 
 local REMOTE_NAME = "PlayGlobalAudio"
 local FPS = 60

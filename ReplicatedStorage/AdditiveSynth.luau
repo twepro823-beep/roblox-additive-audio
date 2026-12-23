@@ -7,25 +7,25 @@ local SoundService = game:GetService("SoundService")
 local SINE_ASSET_ID = "rbxassetid://125290196063877"
 local NOISE_ASSET_ID = "rbxassetid://137248396516271"
 local BASE_FREQUENCY = 440
-local VOICE_COUNT = 128
+local VOICE_COUNT = 192
 local BYTES_PER_VOICE = 3
 local NOISE_BAND_COUNT = 16
-local NOISE_BYTE_OFFSET = VOICE_COUNT * BYTES_PER_VOICE -- 384
-local FRAME_STRIDE = NOISE_BYTE_OFFSET + NOISE_BAND_COUNT -- 400
+local NOISE_BYTE_OFFSET = VOICE_COUNT * BYTES_PER_VOICE -- 576
+local FRAME_STRIDE = NOISE_BYTE_OFFSET + NOISE_BAND_COUNT -- 592
 local FREQ_SCALE_INV = 0.25 -- uint16 quarter-Hz -> Hz
 local DEFAULT_FPS = 60
 local DEFAULT_MASTER_VOLUME = 1.0
 local DEFAULT_SINE_MIX = 1.0
 local DEFAULT_NOISE_MIX = 1.0
-local TARGET_GAIN = 0.80
-local MAX_SUM_VOLUME = 1.95
-local MAX_RMS_VOLUME = 0.58
+local TARGET_GAIN = 0.82
+local MAX_SUM_VOLUME = 2.05
+local MAX_RMS_VOLUME = 0.60
 local MIN_SPEED = 0.05
-local MAX_SPEED = 16.5
+local MAX_SPEED = 20.0
 local NOISE_GATE_RAW = 28 -- hard-gate low noise values so quiet passages have zero hiss/chiado
 
 -- 16 log-spaced bandpass noise bands (~half-octave spacing across 120..10,000 Hz)
--- Tuned specifically for Roblox AudioFilter Bandpass so drums snap without static/chiado
+-- Tuned for Roblox AudioFilter Bandpass: crisp drum transients, zero background chiado
 local NOISE_BAND_CONFIGS = {
 	{ name = "Noise_01", frequency = 145, q = 2.8, gain = 0.045 },
 	{ name = "Noise_02", frequency = 207, q = 2.8, gain = 0.045 },
@@ -66,6 +66,8 @@ export type AdditiveSynth = {
 	_noisePlayers: { AudioPlayer },
 	_noiseVol: { number },
 	_noiseTargetVol: { number },
+	_sineBus: AudioFader,
+	_noiseBus: AudioFader,
 	_wires: { Wire },
 	_voiceLogFreq: { number },
 	_voiceVol: { number },
@@ -167,7 +169,46 @@ function AdditiveSynth.new(options: SynthOptions?): AdditiveSynth
 		targetSink = newOutput
 	end
 
-	-- 128 pre-tracked looping 440 Hz sine partial slots (log-frequency interpolation)
+	-- Studio mastering bus: SineBus + NoiseBus -> MasterEQ -> MasterComp -> MasterLimiter -> targetSink
+	local sineBus = Instance.new("AudioFader")
+	sineBus.Name = "SineBus"
+	sineBus.Volume = sineMix
+	sineBus.Parent = container
+
+	local noiseBus = Instance.new("AudioFader")
+	noiseBus.Name = "NoiseBus"
+	noiseBus.Volume = noiseMix
+	noiseBus.Parent = container
+
+	local masterEQ = Instance.new("AudioEqualizer")
+	masterEQ.Name = "MasterEQ"
+	masterEQ.LowGain = 1.5
+	masterEQ.MidGain = 0.0
+	masterEQ.HighGain = 1.0
+	masterEQ.Parent = container
+
+	local masterComp = Instance.new("AudioCompressor")
+	masterComp.Name = "MasterComp"
+	masterComp.Threshold = -14
+	masterComp.Ratio = 3.0
+	masterComp.Attack = 0.015
+	masterComp.Release = 0.14
+	masterComp.MakeupGain = 2.5
+	masterComp.Parent = container
+
+	local masterLimiter = Instance.new("AudioLimiter")
+	masterLimiter.Name = "MasterLimiter"
+	masterLimiter.MaxLevel = -0.5
+	masterLimiter.Release = 0.05
+	masterLimiter.Parent = container
+
+	table.insert(wires, createWire(sineBus, masterEQ, container))
+	table.insert(wires, createWire(noiseBus, masterEQ, container))
+	table.insert(wires, createWire(masterEQ, masterComp, container))
+	table.insert(wires, createWire(masterComp, masterLimiter, container))
+	table.insert(wires, createWire(masterLimiter, targetSink, container))
+
+	-- 192 Hungarian-tracked looping 440 Hz sine partial slots (log-frequency glide + quadratic companding)
 	local voices: { AudioPlayer } = table.create(VOICE_COUNT)
 	local voiceLogFreq: { number } = table.create(VOICE_COUNT, BASE_LOG_FREQ)
 	local voiceVol: { number } = table.create(VOICE_COUNT, 0)
@@ -184,11 +225,11 @@ function AdditiveSynth.new(options: SynthOptions?): AdditiveSynth
 		player.Parent = container
 		player:Play()
 
-		table.insert(wires, createWire(player, targetSink, container))
+		table.insert(wires, createWire(player, sineBus, container))
 		voices[i] = player
 	end
 
-	-- 16 log-spaced bandpass-filtered white noise bands (formant, percussion & air)
+	-- 16 log-spaced bandpass-filtered white noise bands (pure percussive transients, zero chiado)
 	local noisePlayers: { AudioPlayer } = table.create(NOISE_BAND_COUNT)
 	local noiseVol: { number } = table.create(NOISE_BAND_COUNT, 0)
 	local noiseTargetVol: { number } = table.create(NOISE_BAND_COUNT, 0)
@@ -212,7 +253,7 @@ function AdditiveSynth.new(options: SynthOptions?): AdditiveSynth
 		filter.Parent = container
 
 		table.insert(wires, createWire(player, filter, container))
-		table.insert(wires, createWire(filter, targetSink, container))
+		table.insert(wires, createWire(filter, noiseBus, container))
 		noisePlayers[i] = player
 	end
 
@@ -221,6 +262,8 @@ function AdditiveSynth.new(options: SynthOptions?): AdditiveSynth
 		_noisePlayers = noisePlayers,
 		_noiseVol = noiseVol,
 		_noiseTargetVol = noiseTargetVol,
+		_sineBus = sineBus,
+		_noiseBus = noiseBus,
 		_wires = wires,
 		_voiceLogFreq = voiceLogFreq,
 		_voiceVol = voiceVol,
@@ -295,10 +338,12 @@ end
 
 function AdditiveSynth.setSineMix(self: AdditiveSynth, mix: number)
 	self._sineMix = math.clamp(mix, 0, 2)
+	self._sineBus.Volume = self._sineMix
 end
 
 function AdditiveSynth.setNoiseMix(self: AdditiveSynth, mix: number)
 	self._noiseMix = math.clamp(mix, 0, 2)
+	self._noiseBus.Volume = self._noiseMix
 end
 
 local function findChunkForFrame(chunks: { [number]: ChunkEntry }, frameIndex: number): ChunkEntry?
@@ -318,10 +363,7 @@ local function updateTargets(self: AdditiveSynth, chunk: ChunkEntry, localFrame:
 	local voiceVol = self._voiceVol
 	local targetLogFreq = self._targetLogFreq
 	local targetVol = self._targetVol
-
 	local master = self._masterVolume
-	local sineMaster = master * self._sineMix
-	local noiseMaster = master * self._noiseMix
 
 	local sumAmp = 0
 	local sumSq = 0
@@ -330,7 +372,9 @@ local function updateTargets(self: AdditiveSynth, chunk: ChunkEntry, localFrame:
 		local rawFreq = buffer.readu16(buf, voiceOffset)
 		local rawAmp = buffer.readu8(buf, voiceOffset + 2)
 		if rawFreq > 0 and rawAmp > 0 then
-			local amp = rawAmp / 255
+			-- Decode quadratic companding: amp = (u8/255)^2 (~4x finer quiet vocal precision!)
+			local q = rawAmp / 255
+			local amp = q * q
 			local logF = math.log(rawFreq * FREQ_SCALE_INV)
 			targetVol[i] = amp
 			targetLogFreq[i] = logF
@@ -347,9 +391,9 @@ local function updateTargets(self: AdditiveSynth, chunk: ChunkEntry, localFrame:
 	local scale = 0
 	if sumAmp > 0 then
 		local rms = math.sqrt(sumSq)
-		local peakCap = (MAX_SUM_VOLUME * sineMaster) / sumAmp
-		local rmsCap = (MAX_RMS_VOLUME * sineMaster) / rms
-		scale = math.min(TARGET_GAIN * sineMaster, peakCap, rmsCap)
+		local peakCap = (MAX_SUM_VOLUME * master) / sumAmp
+		local rmsCap = (MAX_RMS_VOLUME * master) / rms
+		scale = math.min(TARGET_GAIN * master, peakCap, rmsCap)
 	end
 
 	for i = 1, VOICE_COUNT do
@@ -365,9 +409,8 @@ local function updateTargets(self: AdditiveSynth, chunk: ChunkEntry, localFrame:
 		if nRaw < NOISE_GATE_RAW then
 			noiseTargetVol[i] = 0
 		else
-			-- Exponential shaping kills background hiss while keeping sharp drum hits intact.
 			local norm = (nRaw - NOISE_GATE_RAW) / (255 - NOISE_GATE_RAW)
-			noiseTargetVol[i] = math.clamp((norm * norm) * NOISE_BAND_CONFIGS[i].gain * noiseMaster, 0, 1)
+			noiseTargetVol[i] = math.clamp((norm * norm) * NOISE_BAND_CONFIGS[i].gain * master, 0, 1)
 		end
 	end
 end
@@ -381,7 +424,7 @@ local function stepVoices(self: AdditiveSynth, dt: number)
 
 	local attackAlpha = math.clamp(dt * 65, 0, 1)
 	local releaseAlpha = math.clamp(dt * 38, 0, 1)
-	local freqAlpha = math.clamp(dt * 50, 0, 1)
+	local freqAlpha = math.clamp(dt * 52, 0, 1)
 
 	for i = 1, VOICE_COUNT do
 		local curV = voiceVol[i]

@@ -51,11 +51,11 @@ NOISE_BAND_COUNT = len(NOISE_BANDS)
 BYTES_PER_FRAME = VOICES_PER_FRAME * BYTES_PER_VOICE + NOISE_BAND_COUNT  # 392
 FREQ_SCALE = 4.0
 MIN_FREQ_HZ = 40.0
-MAX_FREQ_HZ = 4200.0
+MAX_FREQ_HZ = 6800.0  # covers full vocal presence & synth harmonics (PlaybackSpeed <= 15.45)
 MIN_PEAK_SPACING_BINS = 3  # ~16.1 Hz minimum spacing to prevent beating/warble
 CONTINUE_FREQ_RATIO = 0.045  # max relative freq drift to continue an existing partial slot
-NOISE_GATE_U8 = 3
-NOISE_BAND_GATE_U8 = 5
+NOISE_GATE_U8 = 2
+NOISE_BAND_GATE_U8 = 4
 PEAK_MASK_HALF_WIDTH = 2
 
 
@@ -203,8 +203,8 @@ def convert_audio_to_bin(
     y, sr = librosa.load(str(input_path), sr=sample_rate, mono=True)
     duration = float(librosa.get_duration(y=y, sr=sr))
 
-    print("Running HPSS (separating harmonic vs percussive stems)...")
-    y_harm, y_perc = librosa.effects.hpss(y, margin=(1.5, 1.5))
+    print("Running lossless HPSS (margin=1.0 -> y_harm + y_perc == y, zero lost energy)...")
+    y_harm, y_perc = librosa.effects.hpss(y, margin=(1.0, 1.0))
 
     print(
         f"Running harmonic STFT (n_fft={n_fft}, win_length={WIN_LENGTH}, hop_length={hop_length})..."
@@ -214,22 +214,13 @@ def convert_audio_to_bin(
     )
     harm_raw = np.abs(harm_stft)
 
-    # Gentle 3-frame smoothing on harmonic stem keeps sustained notes/vocals rock-solid.
-    if harm_raw.shape[1] >= 3:
-        harm_smooth = harm_raw.copy()
-        harm_smooth[:, 1:-1] = (
-            0.2 * harm_raw[:, :-2] + 0.6 * harm_raw[:, 1:-1] + 0.2 * harm_raw[:, 2:]
-        )
-    else:
-        harm_smooth = harm_raw
-
+    # No extra 3-frame blur: win_length=2048 Hann + offline partial tracker already keep
+    # notes smooth while preserving sharp vocal consonants and synth attacks!
+    harm_smooth = harm_raw
     log_harm = np.log(harm_smooth + 1e-12)
     harm_freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
-    rank_weights = np.where(
-        harm_freqs <= 2000.0,
-        1.0,
-        np.clip(1.0 - (harm_freqs - 2000.0) / 3600.0, 0.45, 1.0),
-    ).astype(np.float32)
+    # True unweighted magnitude ranking matches the real song's spectral balance faithfully.
+    rank_weights = np.ones_like(harm_freqs, dtype=np.float32)
 
     n_bins, n_frames = harm_smooth.shape
     if n_frames == 0:
@@ -296,10 +287,10 @@ def convert_audio_to_bin(
     slot_freqs, slot_mags, cont_rate = _track_partials_into_slots(frame_peaks, voices)
     print(f"Partial continuity rate: {cont_rate:.1f}% of active voice-frames continued cleanly")
 
-    # Normalize harmonic amplitudes at p98.5.
+    # Normalize harmonic amplitudes using the 99.5th percentile for accurate dynamic fidelity.
     active_mags = slot_mags[slot_mags > 0.0]
     if active_mags.size > 0:
-        norm_ref = float(np.percentile(active_mags, 98.5))
+        norm_ref = float(np.percentile(active_mags, 99.5))
         if norm_ref <= 0.0:
             norm_ref = float(np.max(active_mags))
         top_amps = np.clip(np.rint((slot_mags / norm_ref) * 255.0), 0, 255).astype(np.uint8)

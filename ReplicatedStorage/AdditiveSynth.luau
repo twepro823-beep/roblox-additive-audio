@@ -17,21 +17,21 @@ local DEFAULT_FPS = 60
 local DEFAULT_MASTER_VOLUME = 1.0
 local DEFAULT_SINE_MIX = 1.0
 local DEFAULT_NOISE_MIX = 1.0
-local TARGET_GAIN = 0.95
-local MAX_SUM_VOLUME = 3.8
-local MAX_RMS_VOLUME = 0.82
+local TARGET_GAIN = 0.65
+local MAX_SUM_VOLUME = 1.55
+local MAX_RMS_VOLUME = 0.45
 local MIN_SPEED = 0.05
 local MAX_SPEED = 16.0
 
 local NOISE_BAND_CONFIGS = {
-	{ name = "Noise_1_Kick", frequency = 226, q = 1.1, gain = 0.20 },
-	{ name = "Noise_2_Body", frequency = 438, q = 1.1, gain = 0.16 },
-	{ name = "Noise_3_Clap", frequency = 812, q = 1.1, gain = 0.14 },
-	{ name = "Noise_4_Snap", frequency = 1483, q = 1.1, gain = 0.13 },
-	{ name = "Noise_5_Pres", frequency = 2608, q = 1.1, gain = 0.14 },
-	{ name = "Noise_6_Sizzle", frequency = 4205, q = 1.1, gain = 0.16 },
-	{ name = "Noise_7_Hat", frequency = 6203, q = 1.2, gain = 0.18 },
-	{ name = "Noise_8_Air", frequency = 8602, q = 1.1, gain = 0.20 },
+	{ name = "Noise_1_Kick", frequency = 226, q = 1.1, gain = 0.28 },
+	{ name = "Noise_2_Body", frequency = 438, q = 1.1, gain = 0.26 },
+	{ name = "Noise_3_Clap", frequency = 812, q = 1.1, gain = 0.26 },
+	{ name = "Noise_4_Snap", frequency = 1483, q = 1.1, gain = 0.28 },
+	{ name = "Noise_5_Pres", frequency = 2608, q = 1.1, gain = 0.30 },
+	{ name = "Noise_6_Sizzle", frequency = 4205, q = 1.1, gain = 0.32 },
+	{ name = "Noise_7_Hat", frequency = 6203, q = 1.2, gain = 0.35 },
+	{ name = "Noise_8_Air", frequency = 8602, q = 1.1, gain = 0.35 },
 }
 
 export type SynthOptions = {

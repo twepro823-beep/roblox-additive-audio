@@ -22,6 +22,7 @@ type ChunkPayload = {
 -- For 3D spatial playback, pass targetPart = workspace:WaitForChild("Speaker") as a BasePart.
 local synth = AdditiveSynth.new({
 	sineAssetId = "rbxassetid://125290196063877",
+	noiseAssetId = "rbxassetid://137248396516271",
 	masterVolume = 1.0,
 })
 

@@ -5,22 +5,32 @@ local RunService = game:GetService("RunService")
 local SoundService = game:GetService("SoundService")
 
 local SINE_ASSET_ID = "rbxassetid://125290196063877"
+local NOISE_ASSET_ID = "rbxassetid://137248396516271"
 local BASE_FREQUENCY = 440
-local VOICE_COUNT = 64
+local VOICE_COUNT = 128
 local BYTES_PER_VOICE = 3
-local FRAME_STRIDE = VOICE_COUNT * BYTES_PER_VOICE
+local NOISE_BAND_COUNT = 3
+local NOISE_BYTE_OFFSET = VOICE_COUNT * BYTES_PER_VOICE -- 384
+local FRAME_STRIDE = NOISE_BYTE_OFFSET + NOISE_BAND_COUNT -- 387
 local FREQ_SCALE_INV = 0.25 -- uint16 quarter-Hz -> Hz
 local DEFAULT_FPS = 60
 local DEFAULT_MASTER_VOLUME = 1.0
 local TARGET_GAIN = 0.90
-local MAX_SUM_VOLUME = 3.2
-local MAX_RMS_VOLUME = 0.72
+local MAX_SUM_VOLUME = 3.6
+local MAX_RMS_VOLUME = 0.78
 local FREQ_MATCH_RATIO = 0.035
 local MIN_SPEED = 0.05
 local MAX_SPEED = 16.0
 
+local NOISE_BAND_CONFIGS = {
+	{ name = "Noise_Mid", frequency = 725, q = 0.75, gain = 0.14 },
+	{ name = "Noise_Pres", frequency = 2350, q = 0.85, gain = 0.16 },
+	{ name = "Noise_Air", frequency = 6200, q = 0.75, gain = 0.24 },
+}
+
 export type SynthOptions = {
 	sineAssetId: string?,
+	noiseAssetId: string?,
 	targetPart: BasePart?,
 	masterVolume: number?,
 	fps: number?,
@@ -34,6 +44,9 @@ type ChunkEntry = {
 
 export type AdditiveSynth = {
 	_voices: { AudioPlayer },
+	_noisePlayers: { AudioPlayer },
+	_noiseVol: { number },
+	_noiseTargetVol: { number },
 	_wires: { Wire },
 	_voiceFreq: { number },
 	_voiceVol: { number },
@@ -80,6 +93,7 @@ end
 function AdditiveSynth.new(options: SynthOptions?): AdditiveSynth
 	local opts: SynthOptions = options or {}
 	local sineAssetId = opts.sineAssetId or SINE_ASSET_ID
+	local noiseAssetId = opts.noiseAssetId or NOISE_ASSET_ID
 	local masterVolume = opts.masterVolume or DEFAULT_MASTER_VOLUME
 	local fps = opts.fps or DEFAULT_FPS
 	local targetPart = opts.targetPart
@@ -130,6 +144,7 @@ function AdditiveSynth.new(options: SynthOptions?): AdditiveSynth
 		targetSink = newOutput
 	end
 
+	-- 128 pooled looping 440 Hz sine wave voices
 	local voices: { AudioPlayer } = table.create(VOICE_COUNT)
 	local voiceFreq: { number } = table.create(VOICE_COUNT, BASE_FREQUENCY)
 	local voiceVol: { number } = table.create(VOICE_COUNT, 0)
@@ -154,8 +169,39 @@ function AdditiveSynth.new(options: SynthOptions?): AdditiveSynth
 		voices[i] = player
 	end
 
+	-- 3 bandpass-filtered white noise channels for percussion, breath, and air
+	local noisePlayers: { AudioPlayer } = table.create(NOISE_BAND_COUNT)
+	local noiseVol: { number } = table.create(NOISE_BAND_COUNT, 0)
+	local noiseTargetVol: { number } = table.create(NOISE_BAND_COUNT, 0)
+
+	for i = 1, NOISE_BAND_COUNT do
+		local cfg = NOISE_BAND_CONFIGS[i]
+		local player = Instance.new("AudioPlayer")
+		player.Name = cfg.name
+		player.AssetId = noiseAssetId
+		player.Looping = true
+		player.PlaybackSpeed = 1
+		player.Volume = 0
+		player.Parent = container
+		player:Play()
+
+		local filter = Instance.new("AudioFilter")
+		filter.Name = cfg.name .. "_Filter"
+		filter.FilterType = Enum.AudioFilterType.Bandpass
+		filter.Frequency = cfg.frequency
+		filter.Q = cfg.q
+		filter.Parent = container
+
+		table.insert(wires, createWire(player, filter, container))
+		table.insert(wires, createWire(filter, targetSink, container))
+		noisePlayers[i] = player
+	end
+
 	local self = setmetatable({
 		_voices = voices,
+		_noisePlayers = noisePlayers,
+		_noiseVol = noiseVol,
+		_noiseTargetVol = noiseTargetVol,
 		_wires = wires,
 		_voiceFreq = voiceFreq,
 		_voiceVol = voiceVol,
@@ -216,6 +262,14 @@ function AdditiveSynth.silence(self: AdditiveSynth)
 		targetVol[i] = 0
 		voices[i].Volume = 0
 	end
+	local noisePlayers = self._noisePlayers
+	local noiseVol = self._noiseVol
+	local noiseTargetVol = self._noiseTargetVol
+	for i = 1, NOISE_BAND_COUNT do
+		noiseVol[i] = 0
+		noiseTargetVol[i] = 0
+		noisePlayers[i].Volume = 0
+	end
 end
 
 function AdditiveSynth.setMasterVolume(self: AdditiveSynth, volume: number)
@@ -243,8 +297,9 @@ local function updateTargets(self: AdditiveSynth, chunk: ChunkEntry, localFrame:
 	local voiceVol = self._voiceVol
 	local targetFreq = self._targetFreq
 	local targetVol = self._targetVol
+	local master = self._masterVolume
 
-	-- Read linear amplitudes and quarter-Hz interpolated peak frequencies.
+	-- 1. Read 128 harmonic sine peaks (quarter-Hz freq, linear amp).
 	local sumAmp = 0
 	local sumSq = 0
 	for b = 1, VOICE_COUNT do
@@ -265,8 +320,14 @@ local function updateTargets(self: AdditiveSynth, chunk: ChunkEntry, localFrame:
 		usedBin[b] = false
 	end
 
+	-- 2. Read 3 residual noise band amplitudes (mid/snare, presence/breath, air/hi-hats).
+	local noiseTargetVol = self._noiseTargetVol
+	for i = 1, NOISE_BAND_COUNT do
+		local nRaw = buffer.readu8(buf, baseOffset + NOISE_BYTE_OFFSET + (i - 1))
+		noiseTargetVol[i] = math.clamp((nRaw / 255) * NOISE_BAND_CONFIGS[i].gain * master, 0, 1)
+	end
+
 	-- RMS + peak limiter so output stays loud, clear, and distortion-free.
-	local master = self._masterVolume
 	local scale = 0
 	if sumAmp > 0 then
 		local rms = math.sqrt(sumSq)
@@ -324,14 +385,12 @@ local function updateTargets(self: AdditiveSynth, chunk: ChunkEntry, localFrame:
 			usedBin[b] = true
 			targetFreq[quietestVoice] = binFreq[b]
 			targetVol[quietestVoice] = math.clamp(binAmp[b] * scale, 0, 1)
-			-- Snap pitch immediately when starting from silence.
 			if voiceVol[quietestVoice] < 0.005 then
 				voiceFreq[quietestVoice] = binFreq[b]
 			end
 		end
 	end
 
-	-- Smoothly fade out unmatched voices.
 	for v = 1, VOICE_COUNT do
 		if not usedVoice[v] then
 			targetVol[v] = 0
@@ -373,6 +432,23 @@ local function stepVoices(self: AdditiveSynth, dt: number)
 			player.Volume = newV
 		end
 	end
+
+	-- Fast transient response on the 3 filtered noise bands
+	local noisePlayers = self._noisePlayers
+	local noiseVol = self._noiseVol
+	local noiseTargetVol = self._noiseTargetVol
+	local noiseAlpha = math.clamp(dt * 60, 0, 1)
+
+	for i = 1, NOISE_BAND_COUNT do
+		local curN = noiseVol[i]
+		local tgtN = noiseTargetVol[i]
+		local newN = curN + (tgtN - curN) * noiseAlpha
+		if newN < 0.001 and tgtN == 0 then
+			newN = 0
+		end
+		noiseVol[i] = newN
+		noisePlayers[i].Volume = newN
+	end
 end
 
 function AdditiveSynth.start(self: AdditiveSynth)
@@ -413,6 +489,9 @@ function AdditiveSynth.start(self: AdditiveSynth)
 					for v = 1, VOICE_COUNT do
 						self._targetVol[v] = 0
 					end
+					for n = 1, NOISE_BAND_COUNT do
+						self._noiseTargetVol[n] = 0
+					end
 					self._lastFrameIndex = -2
 				end
 			end
@@ -435,6 +514,9 @@ end
 function AdditiveSynth.destroy(self: AdditiveSynth)
 	self:stop()
 	for _, player in self._voices do
+		player:Stop()
+	end
+	for _, player in self._noisePlayers do
 		player:Stop()
 	end
 	if self._emitter then

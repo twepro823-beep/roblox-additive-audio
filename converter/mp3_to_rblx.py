@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Convert an MP3 (or other audio file) into packed additive-synthesis frames for Roblox.
+"""Convert an MP3 (or other audio file) into Sines + Noise (SMS) frames for Roblox.
 
 Binary format (little-endian, headerless stream of frames):
   - Sample rate during STFT: 22050 Hz (mono)
-  - STFT: zero-padded n_fft=4096 with win_length=1536 (69.7 ms Hann window — crisp transients, 5.38 Hz grid)
+  - STFT: n_fft=4096, win_length=2048 (92.9 ms Hann window, 5.38 Hz bin grid)
   - Frame rate: 60 fps (hop_length = round(22050 / 60) = 368)
-  - Peak picking: true local maxima with non-maximum suppression + log-parabolic interpolation
-  - Perceptual ranking: favors clear vocals/harmonics over low-end rumble while storing true amplitudes
-  - Voices per frame: top 64 cleanest frequency peaks (35..7040 Hz)
-  - Bytes per voice: 3 bytes -> struct.pack("<HB", freq_quarter_hz, amplitude_u8)
-    where freq_hz = freq_quarter_hz * 0.25 (0.25 Hz resolution up to 16,383.75 Hz)
-  - Bytes per frame: 64 * 3 = 192 bytes
-  - Bytes per second: 192 * 60 = 11,520 bytes (10s chunk = 115,200 bytes)
+  - Per-frame payload (FRAME_STRIDE = 387 bytes):
+      * 128 harmonic sine voices x 3 bytes: struct.pack("<HB", freq_quarter_hz, amp_u8)
+        where freq_hz = freq_quarter_hz * 0.25 (0.25 Hz resolution, 40..3800 Hz)
+      * 3 residual noise bands x 1 byte: struct.pack("<BBB", mid_u8, pres_u8, air_u8)
+        - mid:  250..1200 Hz  (snare body / claps / low-mid grit)
+        - pres: 1200..3500 Hz (vocal breath / consonants / snare snap)
+        - air:  3500..9000 Hz (hi-hats / cymbals / sparkle / air)
+  - Bytes per second: 387 * 60 = 23,220 bytes (10s chunk = 232,200 bytes)
 """
 
 from __future__ import annotations
@@ -30,16 +31,23 @@ import numpy as np
 
 SAMPLE_RATE = 22050
 N_FFT = 4096
-WIN_LENGTH = 2048  # ~92.9 ms Hann window: sweet spot for clean bass + tight rhythm
+WIN_LENGTH = 2048
 FPS = 60
-VOICES_PER_FRAME = 64
+VOICES_PER_FRAME = 128
 BYTES_PER_VOICE = 3
-BYTES_PER_FRAME = VOICES_PER_FRAME * BYTES_PER_VOICE
-FREQ_SCALE = 4.0  # quarter-Hz fixed-point encoding in uint16
+NOISE_BANDS: tuple[tuple[float, float], ...] = (
+    (250.0, 1200.0),
+    (1200.0, 3500.0),
+    (3500.0, 9000.0),
+)
+BYTES_PER_FRAME = VOICES_PER_FRAME * BYTES_PER_VOICE + len(NOISE_BANDS)
+FREQ_SCALE = 4.0
 MIN_FREQ_HZ = 40.0
-MAX_FREQ_HZ = 3500.0  # cuts high-frequency noise chirps ("alien lasers") from hi-hats/fizz
-MIN_PEAK_SPACING_BINS = 3  # ~16.1 Hz minimum spacing to prevent beating/warble
-NOISE_GATE_U8 = 4
+MAX_FREQ_HZ = 3800.0
+MIN_PEAK_SPACING_BINS = 3
+NOISE_GATE_U8 = 3
+NOISE_BAND_GATE_U8 = 6
+PEAK_MASK_HALF_WIDTH = 2  # Hann main-lobe mask radius when computing residual noise
 
 
 def _extract_frame_peaks(
@@ -53,24 +61,23 @@ def _extract_frame_peaks(
     max_bin: int,
     voices: int,
     min_spacing: int,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, list[int]]:
     """Find top-N true spectral peaks with log-magnitude parabolic interpolation."""
-    # Strict local maxima strictly within [min_bin, max_bin].
     center = mag_frame[min_bin : max_bin + 1]
     left = mag_frame[min_bin - 1 : max_bin]
     right = mag_frame[min_bin + 1 : max_bin + 2]
     is_peak = (center > left) & (center >= right) & (center > 0.0)
     peak_bins = np.nonzero(is_peak)[0] + min_bin
 
+    out_freqs = np.zeros(voices, dtype=np.float32)
+    out_mags = np.zeros(voices, dtype=np.float32)
     if peak_bins.size == 0:
-        return np.zeros(voices, dtype=np.float32), np.zeros(voices, dtype=np.float32)
+        return out_freqs, out_mags, []
 
-    # Rank peaks with gentle perceptual weighting so vocals/melody aren't starved by sub-bass.
     ranked_mags = mag_frame[peak_bins] * rank_weights[peak_bins]
     order = np.argsort(-ranked_mags)
     peak_bins = peak_bins[order]
 
-    # Greedy non-maximum suppression so adjacent side-lobes of one note don't beat together.
     selected_bins: list[int] = []
     for b in peak_bins:
         bi = int(b)
@@ -80,11 +87,8 @@ def _extract_frame_peaks(
                 break
 
     k = len(selected_bins)
-    out_freqs = np.zeros(voices, dtype=np.float32)
-    out_mags = np.zeros(voices, dtype=np.float32)
-
     if k == 0:
-        return out_freqs, out_mags
+        return out_freqs, out_mags, []
 
     sb_arr = np.asarray(selected_bins, dtype=np.int32)
     alpha = log_mag_frame[sb_arr - 1]
@@ -101,7 +105,7 @@ def _extract_frame_peaks(
 
     out_freqs[:k] = true_freqs.astype(np.float32)
     out_mags[:k] = true_mags.astype(np.float32)
-    return out_freqs, out_mags
+    return out_freqs, out_mags, selected_bins
 
 
 def convert_audio_to_bin(
@@ -116,7 +120,7 @@ def convert_audio_to_bin(
     max_freq: float = MAX_FREQ_HZ,
     min_spacing_bins: int = MIN_PEAK_SPACING_BINS,
 ) -> dict[str, float | int]:
-    """Run STFT peak-tracking on input audio and write packed quarter-Hz .bin file."""
+    """Run Sines + Noise (SMS) STFT decomposition and write packed .bin file."""
     hop_length = max(1, round(sample_rate / fps))
 
     print(f"Loading {input_path} (mono, {sample_rate} Hz)...")
@@ -129,44 +133,49 @@ def convert_audio_to_bin(
     stft_matrix = librosa.stft(
         y, n_fft=n_fft, win_length=WIN_LENGTH, hop_length=hop_length, window="hann"
     )
-    magnitudes = np.abs(stft_matrix)  # shape: (n_bins, n_frames)
+    raw_magnitudes = np.abs(stft_matrix)  # used for sharp transient noise residual
 
-    # Gentle 3-frame temporal smoothing kills 1-frame random noise blips ("alien chirps")
-    # while keeping real notes, chords, and vocal lines steady.
-    if magnitudes.shape[1] >= 3:
-        smoothed = magnitudes.copy()
-        smoothed[:, 1:-1] = (
-            0.2 * magnitudes[:, :-2]
-            + 0.6 * magnitudes[:, 1:-1]
-            + 0.2 * magnitudes[:, 2:]
+    # 3-frame temporal smoothing for clean harmonic peak tracking without 1-frame blips.
+    if raw_magnitudes.shape[1] >= 3:
+        smooth_magnitudes = raw_magnitudes.copy()
+        smooth_magnitudes[:, 1:-1] = (
+            0.2 * raw_magnitudes[:, :-2]
+            + 0.6 * raw_magnitudes[:, 1:-1]
+            + 0.2 * raw_magnitudes[:, 2:]
         )
-        magnitudes = smoothed
+    else:
+        smooth_magnitudes = raw_magnitudes
 
-    log_magnitudes = np.log(magnitudes + 1e-12)
+    log_magnitudes = np.log(smooth_magnitudes + 1e-12)
     freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
 
-    # Natural weighting: full weight on bass/chords/vocals (40..1800 Hz),
-    # gentle rolloff above 1800 Hz so unpitched hiss never steals harmonic voice slots.
     rank_weights = np.where(
         freqs <= 1800.0,
         1.0,
-        np.clip(1.0 - (freqs - 1800.0) / 3000.0, 0.35, 1.0),
+        np.clip(1.0 - (freqs - 1800.0) / 3500.0, 0.4, 1.0),
     ).astype(np.float32)
 
-    n_bins, n_frames = magnitudes.shape
+    n_bins, n_frames = smooth_magnitudes.shape
     if n_frames == 0:
         raise ValueError("Input audio produced 0 STFT frames.")
 
     min_bin = max(1, int(np.ceil(min_freq * n_fft / sr)))
     max_bin = min(n_bins - 2, int(np.floor(max_freq * n_fft / sr)))
 
+    band_masks = [
+        (freqs >= lo) & (freqs < hi) for (lo, hi) in NOISE_BANDS
+    ]
+
     all_freqs = np.zeros((n_frames, voices), dtype=np.float32)
     all_mags = np.zeros((n_frames, voices), dtype=np.float32)
+    all_noise = np.zeros((n_frames, len(NOISE_BANDS)), dtype=np.float32)
 
-    print(f"Extracting top {voices} interpolated peaks/frame ({min_freq:.0f}..{max_freq:.0f} Hz)...")
+    print(
+        f"Extracting {voices} interpolated harmonic peaks + {len(NOISE_BANDS)} residual noise bands/frame..."
+    )
     for frame_i in range(n_frames):
-        f_row, m_row = _extract_frame_peaks(
-            magnitudes[:, frame_i],
+        f_row, m_row, selected_bins = _extract_frame_peaks(
+            smooth_magnitudes[:, frame_i],
             log_magnitudes[:, frame_i],
             rank_weights,
             sr=sr,
@@ -179,7 +188,19 @@ def convert_audio_to_bin(
         all_freqs[frame_i] = f_row
         all_mags[frame_i] = m_row
 
-    # Normalize using the 98.5th percentile of active peaks for loud, balanced full-track presence.
+        # Mask out captured harmonic main lobes from the raw frame to measure residual noise energy.
+        residual = raw_magnitudes[:, frame_i].copy()
+        for sb in selected_bins:
+            lo_i = max(0, sb - PEAK_MASK_HALF_WIDTH)
+            hi_i = min(n_bins, sb + PEAK_MASK_HALF_WIDTH + 1)
+            residual[lo_i:hi_i] = 0.0
+
+        for bi, mask in enumerate(band_masks):
+            band_vals = residual[mask]
+            if band_vals.size > 0:
+                all_noise[frame_i, bi] = float(np.sqrt(np.mean(band_vals * band_vals)))
+
+    # Normalize harmonic peaks at p98.5.
     active_mags = all_mags[all_mags > 0.0]
     if active_mags.size > 0:
         norm_ref = float(np.percentile(active_mags, 98.5))
@@ -190,21 +211,37 @@ def convert_audio_to_bin(
     else:
         top_amps = np.zeros_like(all_mags, dtype=np.uint8)
 
-    # Encode frequency as quarter-Hz uint16 (0.25 Hz resolution, still 3 bytes/voice!).
+    # Normalize each residual noise band independently at p99.0.
+    noise_u8 = np.zeros_like(all_noise, dtype=np.uint8)
+    for bi in range(len(NOISE_BANDS)):
+        col = all_noise[:, bi]
+        nz = col[col > 0.0]
+        if nz.size > 0:
+            n_ref = float(np.percentile(nz, 99.0))
+            if n_ref > 0.0:
+                q = np.clip(np.rint((col / n_ref) * 255.0), 0, 255).astype(np.uint8)
+                q[q < NOISE_BAND_GATE_U8] = 0
+                noise_u8[:, bi] = q
+
     freq_q = np.clip(np.rint(all_freqs * FREQ_SCALE), 0, 65535).astype(np.uint16)
     freq_q[top_amps == 0] = 0
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    packer = struct.Struct("<HB")
-    packed = bytearray(n_frames * voices * BYTES_PER_VOICE)
+    voice_packer = struct.Struct("<HB")
+    noise_packer = struct.Struct("<BBB")
+    frame_stride = voices * BYTES_PER_VOICE + len(NOISE_BANDS)
+    packed = bytearray(n_frames * frame_stride)
 
     offset = 0
     for frame_i in range(n_frames):
         f_row_q = freq_q[frame_i]
         a_row = top_amps[frame_i]
         for v in range(voices):
-            packer.pack_into(packed, offset, int(f_row_q[v]), int(a_row[v]))
+            voice_packer.pack_into(packed, offset, int(f_row_q[v]), int(a_row[v]))
             offset += BYTES_PER_VOICE
+        n_row = noise_u8[frame_i]
+        noise_packer.pack_into(packed, offset, int(n_row[0]), int(n_row[1]), int(n_row[2]))
+        offset += 3
 
     output_path.write_bytes(packed)
 
@@ -215,7 +252,7 @@ def convert_audio_to_bin(
         "fps": fps,
         "hop_length": hop_length,
         "bytes": len(packed),
-        "bytes_per_frame": voices * BYTES_PER_VOICE,
+        "bytes_per_frame": frame_stride,
     }
 
 
@@ -240,7 +277,7 @@ def serve_directory(directory: Path, host: str, port: int) -> None:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Convert an MP3 file into additive-synthesis binary frames for Roblox."
+        description="Convert an MP3 file into Sines + Noise binary frames for Roblox."
     )
     parser.add_argument("input", type=Path, help="Path to input .mp3 audio file.")
     parser.add_argument(
@@ -263,7 +300,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--voices",
         type=int,
         default=VOICES_PER_FRAME,
-        help=f"Top spectral peaks per frame (default: {VOICES_PER_FRAME}).",
+        help=f"Top harmonic peaks per frame (default: {VOICES_PER_FRAME}).",
     )
     parser.add_argument(
         "--serve",
@@ -303,6 +340,7 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"Wrote {output_path} ({stats['bytes']:,} bytes, "
         f"{stats['frames']} frames @ {stats['fps']} fps, "
+        f"{stats['bytes_per_frame']} bytes/frame, "
         f"{stats['duration_s']:.2f}s audio)"
     )
 

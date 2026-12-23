@@ -10,9 +10,10 @@ local AUDIO_URL = "https://raw.githubusercontent.com/twepro823-beep/roblox-audio
 
 local REMOTE_NAME = "PlayGlobalAudio"
 local FPS = 60
-local VOICE_COUNT = 64
+local VOICE_COUNT = 128
 local BYTES_PER_VOICE = 3
-local FRAME_STRIDE = VOICE_COUNT * BYTES_PER_VOICE
+local NOISE_BAND_COUNT = 3
+local FRAME_STRIDE = VOICE_COUNT * BYTES_PER_VOICE + NOISE_BAND_COUNT
 local CHUNK_SECONDS = 10
 local CHUNK_FRAMES = FPS * CHUNK_SECONDS
 local START_DELAY_SECONDS = 1.5
